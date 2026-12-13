@@ -127,11 +127,20 @@ class Vault:
         self.db = sqlite3.connect(str(self.path), isolation_level=None,
                                   check_same_thread=False)
         self.db.row_factory = sqlite3.Row
-        self.db.execute("PRAGMA journal_mode=WAL")
-        self.db.execute("PRAGMA foreign_keys=ON")
         self.db.execute("PRAGMA busy_timeout=30000")
-        self._schema()
-        self._migrate()
+        self.db.execute("PRAGMA foreign_keys=ON")
+        # Concurrent first-open: WAL switch + schema creation can hit
+        # "database is locked" despite busy_timeout; retry briefly.
+        for attempt in range(50):
+            try:
+                self.db.execute("PRAGMA journal_mode=WAL")
+                self._schema()
+                self._migrate()
+                break
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc) or attempt == 49:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -548,6 +557,8 @@ class Vault:
             exit_code = -1
         for thread in threads:
             thread.join(timeout=5)
+        proc.stdout.close()
+        proc.stderr.close()
         out = b"".join(buffers["out"]) + b"".join(buffers["err"])
         text = out.decode("utf-8", "replace")
         text, redactions = redact_secrets(text)
