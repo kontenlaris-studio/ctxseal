@@ -43,7 +43,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 CHUNK_BYTES = 4096
 SNIPPET_BYTES = 800
 STATE_BUDGET = 2048
@@ -722,6 +722,131 @@ def install_hooks(settings_path: str, command: str) -> dict:
     return {"settings": str(path), "added": added,
             "already_present": not added}
 
+
+# -- host installers -----------------------------------------------------------
+# MCP registration for the 11 hosts context-mode supports, plus Muse Code.
+# Config paths/shapes checked against host documentation, Dec 2026. Hooks
+# (automatic prevention) exist only where the host exposes a hook contract
+# with the Claude Code payload shape; everywhere else the seal_* MCP tools
+# are the integration.
+HOSTS = {
+    "claude-code": {"path": ".claude/.mcp.json", "kind": "mcpServers",
+                    "hooks": ".claude/settings.json"},
+    "codex": {"path": ".codex/config.toml", "kind": "toml"},
+    "gemini": {"path": ".gemini/settings.json", "kind": "mcpServers"},
+    "qwen": {"path": ".qwen/settings.json", "kind": "mcpServers"},
+    "pi": {"path": ".pi/agent/mcp.json", "kind": "mcpServers"},
+    "omp": {"path": ".omp/agent/mcp.json", "kind": "mcpServers"},
+    "opencode": {"path": ".config/opencode/opencode.json", "kind": "opencode"},
+    "copilot-cli": {"path": ".copilot/mcp-config.json", "kind": "mcpServers"},
+    "kiro": {"path": ".kiro/settings/mcp.json", "kind": "mcpServers"},
+    "vscode": {"path": ".vscode/mcp.json", "kind": "vscode", "project": True},
+    "zcode": {"path": ".zcode/cli/config.json", "kind": "zcode"},
+    "muse-code": {"path": ".mcp.json", "kind": "mcpServers", "project": True,
+                  "hooks": ".muse/hooks.json", "hooks_project": True},
+}
+
+
+def _server_entry(python: str, script: str) -> dict:
+    return {"command": python, "args": [script, "mcp"]}
+
+
+def _merge_json(path: Path, mutate) -> bool:
+    """Load JSON (or {}), mutate in place, write back with backup.
+
+    Returns True when the file changed."""
+    existing = {}
+    if path.exists():
+        existing = json.loads(path.read_text() or "{}")
+    before = json.dumps(existing, sort_keys=True)
+    mutate(existing)
+    if json.dumps(existing, sort_keys=True) == before:
+        return False
+    if path.exists():
+        path.with_suffix(path.suffix + ".ctxseal-bak").write_text(
+            path.read_text())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(existing, indent=2) + "\n")
+    return True
+
+
+def install_host(host: str, home: str | Path | None = None,
+                 project: str | Path | None = None,
+                 python: str | None = None, script: str | None = None,
+                 dry_run: bool = False) -> dict:
+    if host not in HOSTS:
+        raise ValueError(f"unknown host {host}; choose from "
+                         + ", ".join(sorted(HOSTS)))
+    spec = HOSTS[host]
+    home = Path(home or Path.home()).expanduser()
+    project = Path(project or Path.cwd()).expanduser()
+    python = python or sys.executable
+    script = script or str(Path(__file__).resolve())
+    base = project if spec.get("project") else home
+    path = base / spec["path"]
+    entry = _server_entry(python, script)
+    result = {"host": host, "config": str(path), "kind": spec["kind"],
+              "hooks": bool(spec.get("hooks")), "dry_run": dry_run}
+    if dry_run:
+        result["planned"] = entry
+        return result
+    kind = spec["kind"]
+    if kind == "toml":
+        text = path.read_text() if path.exists() else ""
+        if "[mcp_servers.ctxseal]" in text:
+            result["changed"] = False
+        else:
+            if path.exists():
+                path.with_suffix(".toml.ctxseal-bak").write_text(text)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            block = (f'\n[mcp_servers.ctxseal]\ncommand = "{python}"\n'
+                     f'args = ["{script}", "mcp"]\n')
+            path.write_text(text + block)
+            result["changed"] = True
+    elif kind == "opencode":
+        def mutate(cfg):
+            mcp = cfg.setdefault("mcp", {})
+            target = mcp.setdefault("servers", {}) \
+                if isinstance(mcp.get("servers"), dict) else mcp
+            target["ctxseal"] = {"type": "local",
+                                 "command": [python, script, "mcp"],
+                                 "enabled": True}
+        result["changed"] = _merge_json(path, mutate)
+    elif kind == "vscode":
+        def mutate(cfg):
+            cfg.setdefault("servers", {})["ctxseal"] = {
+                "type": "stdio", **entry}
+        result["changed"] = _merge_json(path, mutate)
+    elif kind == "zcode":
+        def mutate(cfg):
+            servers = cfg.setdefault("mcp", {}).setdefault("servers", {})
+            servers["ctxseal"] = {**entry, "enable": True}
+        result["changed"] = _merge_json(path, mutate)
+    else:  # mcpServers
+        def mutate(cfg):
+            cfg.setdefault("mcpServers", {})["ctxseal"] = entry
+        result["changed"] = _merge_json(path, mutate)
+    if spec.get("hooks"):
+        hook_base = project if spec.get("hooks_project") else home
+        hook_path = hook_base / spec["hooks"]
+        installed = install_hooks(str(hook_path),
+                                  f"{python} {script} hook")
+        result["hooks_config"] = str(hook_path)
+        result["hooks_added"] = installed["added"]
+    return result
+
+
+def detected_hosts(home: str | Path | None = None) -> list[str]:
+    home = Path(home or Path.home()).expanduser()
+    found = []
+    for host, spec in HOSTS.items():
+        if spec.get("project"):
+            continue
+        marker = home / Path(spec["path"]).parts[0]
+        if marker.exists():
+            found.append(host)
+    return found
+
 # -- MCP server (stdio, JSON-RPC) -------------------------------------------
 MCP_TOOLS = [
     {"name": "seal_index", "description":
@@ -883,6 +1008,11 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--timeout", type=int, default=120)
     p = sub.add_parser("install-hooks")
     p.add_argument("--settings", default="~/.claude/settings.json")
+    sub.add_parser("hosts")
+    p = sub.add_parser("install")
+    p.add_argument("--host", choices=sorted(HOSTS))
+    p.add_argument("--all-detected", action="store_true")
+    p.add_argument("--dry-run", action="store_true")
     args = parser.parse_args(argv)
     vault = Vault(args.db)
     try:
@@ -894,6 +1024,19 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "install-hooks":
             command = f"{sys.executable} {Path(__file__).resolve()} hook"
             out = install_hooks(args.settings, command)
+            print(json.dumps(out, ensure_ascii=False, indent=1))
+            return 0
+        if args.cmd == "hosts":
+            print(json.dumps(
+                {h: {"config": spec["path"], "format": spec["kind"],
+                     "automatic_hooks": bool(spec.get("hooks"))}
+                 for h, spec in sorted(HOSTS.items())}, indent=1))
+            return 0
+        if args.cmd == "install":
+            targets = detected_hosts() if args.all_detected else [args.host]
+            if not targets or targets == [None]:
+                parser.error("install needs --host or --all-detected")
+            out = [install_host(h, dry_run=args.dry_run) for h in targets]
             print(json.dumps(out, ensure_ascii=False, indent=1))
             return 0
         if args.cmd == "batch":

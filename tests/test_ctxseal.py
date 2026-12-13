@@ -7,7 +7,8 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from ctxseal import Vault, handle_hook, install_hooks, sha512_hex, stats_bar  # noqa: E402
+from ctxseal import (HOSTS, Vault, detected_hosts, handle_hook,
+                     install_host, install_hooks, sha512_hex, stats_bar)  # noqa: E402
 
 LOG = "\n".join(
     f"2026-12-13 INFO worker-{i % 7} processed job {i} in {i % 90}ms"
@@ -189,6 +190,49 @@ class CtxSealTest(unittest.TestCase):
         self.assertTrue(any("NEEDLE-1" in h["snippet"]
                             for h in out["hits"]))
         self.assertIn("kept out", stats_bar(self.vault.stats()))
+
+    def test_install_all_hosts_idempotent(self):
+        home = Path(self.tmp.name) / "home"
+        project = Path(self.tmp.name) / "proj"
+        home.mkdir(); project.mkdir()
+        self.assertEqual(len(HOSTS), 12)
+        for host in HOSTS:
+            first = install_host(host, home=home, project=project,
+                                 python="python3", script="/x/ctxseal.py")
+            second = install_host(host, home=home, project=project,
+                                  python="python3", script="/x/ctxseal.py")
+            self.assertTrue(first["changed"], host)
+            self.assertFalse(second["changed"], host)
+            self.assertTrue(Path(first["config"]).exists(), host)
+        codex = (home / ".codex/config.toml").read_text()
+        self.assertEqual(codex.count("[mcp_servers.ctxseal]"), 1)
+        opencode = json.loads(
+            (home / ".config/opencode/opencode.json").read_text())
+        self.assertEqual(opencode["mcp"]["ctxseal"]["command"],
+                         ["python3", "/x/ctxseal.py", "mcp"])
+        zcode = json.loads((home / ".zcode/cli/config.json").read_text())
+        self.assertTrue(zcode["mcp"]["servers"]["ctxseal"]["enable"])
+        vscode = json.loads((project / ".vscode/mcp.json").read_text())
+        self.assertEqual(vscode["servers"]["ctxseal"]["type"], "stdio")
+        claude_hooks = json.loads(
+            (home / ".claude/settings.json").read_text())
+        self.assertIn("PreToolUse", claude_hooks["hooks"])
+
+    def test_install_preserves_existing_and_dry_run(self):
+        home = Path(self.tmp.name) / "home2"
+        (home / ".gemini").mkdir(parents=True)
+        settings = home / ".gemini/settings.json"
+        settings.write_text(json.dumps(
+            {"theme": "dark", "mcpServers": {"other": {"command": "x"}}}))
+        dry = install_host("gemini", home=home, dry_run=True)
+        self.assertTrue(dry["dry_run"])
+        self.assertNotIn("ctxseal", settings.read_text())
+        install_host("gemini", home=home)
+        data = json.loads(settings.read_text())
+        self.assertEqual(data["theme"], "dark")
+        self.assertIn("other", data["mcpServers"])
+        self.assertIn("ctxseal", data["mcpServers"])
+        self.assertIn("gemini", detected_hosts(home))
 
 
 if __name__ == "__main__":

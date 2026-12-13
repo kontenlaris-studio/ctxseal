@@ -7,7 +7,7 @@
 **Sealed context vault for coding agents — large tool output stays out of the
 context window, sealed locally under SHA-512.**
 
-![version](https://img.shields.io/badge/version-1.1.0-0A1931?style=for-the-badge&labelColor=FF7A00)
+![version](https://img.shields.io/badge/version-1.2.0-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![python](https://img.shields.io/badge/Python-3.10%2B-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![license](https://img.shields.io/badge/License-MIT-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![by](https://img.shields.io/badge/By-Kontenlaris%20Studio-0A1931?style=for-the-badge&labelColor=FF7A00)
@@ -129,6 +129,39 @@ echo '[["git","log","--stat"],["make","test"]]' | \
 python3 ctxseal.py stats --bar
 ```
 
+## Supported hosts
+
+One command registers CtxSeal's MCP server with your agent — merging into
+its existing config, idempotently, with a backup:
+
+```sh
+python3 ctxseal.py install --host codex        # or gemini, opencode, …
+python3 ctxseal.py install --all-detected      # every host found on disk
+python3 ctxseal.py install --host kiro --dry-run
+python3 ctxseal.py hosts                       # full list
+```
+
+| Host | Config written | Automatic hooks |
+|---|---|---|
+| Claude Code | `~/.claude/.mcp.json` + hooks in `~/.claude/settings.json` | yes |
+| Muse Code | `.mcp.json` + `.muse/hooks.json` | yes |
+| Codex | `~/.codex/config.toml` (`[mcp_servers.ctxseal]`) | MCP tools |
+| Gemini CLI | `~/.gemini/settings.json` | MCP tools |
+| Qwen Code | `~/.qwen/settings.json` | MCP tools |
+| Pi | `~/.pi/agent/mcp.json` | MCP tools |
+| OMP | `~/.omp/agent/mcp.json` | MCP tools |
+| OpenCode | `~/.config/opencode/opencode.json` | MCP tools |
+| Copilot CLI | `~/.copilot/mcp-config.json` | MCP tools |
+| Kiro | `~/.kiro/settings/mcp.json` | MCP tools |
+| VS Code | `.vscode/mcp.json` (`servers`) | MCP tools |
+| ZCode | `~/.zcode/cli/config.json` (`mcp.servers`) | MCP tools |
+
+Config paths and shapes were checked against host documentation in
+December 2026 and are covered by shape tests for all 12 hosts; they have
+not all been live-tested inside each host. Automatic prevention hooks need
+a host hook contract, so today they run on Claude Code and Muse Code;
+everywhere else the agent calls the `seal_*` tools itself.
+
 ## How it works
 
 1. **Seal** — input is split losslessly into ≤4 KiB chunks (heading-aware for
@@ -156,7 +189,7 @@ for output that is large and whose answer is small.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v   # 15 tests
+python3 -m unittest discover -s tests -v   # 17 tests
 ```
 
 Covering dedup, tamper detection (chunk and journal), env scrubbing, output
