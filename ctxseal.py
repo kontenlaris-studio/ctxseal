@@ -27,6 +27,7 @@ MIT licensed. Original implementation; not affiliated with context-mode.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import hmac
 import http.client
@@ -46,7 +47,7 @@ import urllib.parse
 import zlib
 from pathlib import Path
 
-VERSION = "1.4.0"
+VERSION = "1.5.0"
 CHUNK_BYTES = 4096
 SNIPPET_BYTES = 800
 STATE_BUDGET = 2048
@@ -128,8 +129,9 @@ class Vault:
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
-        self.db.execute("PRAGMA busy_timeout=5000")
+        self.db.execute("PRAGMA busy_timeout=30000")
         self._schema()
+        self._migrate()
         try:
             os.chmod(self.path, 0o600)
         except OSError:
@@ -167,6 +169,24 @@ class Vault:
                 body, heading, content='', tokenize='trigram');
             """
         )
+    SCHEMA_VERSION = 1
+
+    def _migrate(self) -> None:
+        """Stamp/check schema version; refuse vaults from the future."""
+        row = self.db.execute(
+            "SELECT value FROM meta WHERE key='schema_version'").fetchone()
+        if row is None:
+            self.db.execute(
+                "INSERT OR IGNORE INTO meta(key,value)"
+                " VALUES('schema_version',?)", (str(self.SCHEMA_VERSION),))
+            return
+        version = int(row[0])
+        if version > self.SCHEMA_VERSION:
+            raise ValueError(
+                f"vault schema v{version} is newer than this CtxSeal "
+                f"supports (v{self.SCHEMA_VERSION}); upgrade CtxSeal")
+        # future migrations run here, one version step at a time
+
     def _write_txn(self):
         """Context manager: BEGIN IMMEDIATE so concurrent writers queue
         instead of forking the journal chain or losing index writes."""
@@ -484,7 +504,8 @@ class Vault:
         env = {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
         env.update(extra_env or {})
         started = time.time()
-        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+        proc = subprocess.Popen(argv, stdin=subprocess.DEVNULL,
+                                stdout=subprocess.PIPE,
                                 stderr=subprocess.PIPE, env=env,
                                 start_new_session=True)
         buffers: dict[str, list[bytes]] = {"out": [], "err": []}
@@ -600,7 +621,7 @@ class Vault:
             conn.request("GET", path, headers={
                 "Host": host_header,
                 "User-Agent": f"CtxSeal/{VERSION}",
-                "Accept-Encoding": "identity",
+                "Accept-Encoding": "gzip, deflate, identity",
                 "Connection": "close",
             })
             resp = conn.getresponse()
@@ -615,6 +636,16 @@ class Vault:
             if resp.status != 200:
                 raise ValueError(f"fetch failed: HTTP {resp.status}")
             data = resp.read(MAX_FETCH_BYTES + 1)
+            encoding = (resp.getheader("Content-Encoding") or "").lower()
+            if encoding in ("gzip", "x-gzip", "deflate") and data:
+                try:
+                    data = (gzip.decompress(data) if "gzip" in encoding
+                            else zlib.decompress(data))
+                except (OSError, zlib.error):
+                    pass  # seal as received rather than fail the fetch
+                if len(data) > MAX_FETCH_BYTES:
+                    raise ValueError(
+                        "decompressed response exceeds 10 MiB cap")
         finally:
             conn.close()
         if len(data) > MAX_FETCH_BYTES:
@@ -780,6 +811,8 @@ class Vault:
                        "detail": integrity})
         checks.append({"check": "sha512 verify", **{
             "ok": self.verify()["ok"]}})
+        checks.append({"check": "schema version", "ok": True,
+                       "detail": f"v{self.SCHEMA_VERSION}"})
         checks.append({"check": "hmac signing (CTXSEAL_KEY)",
                        "ok": True, "detail": "on" if self._key else "off"})
         return {"version": VERSION, "db": str(self.path), "checks": checks,
@@ -1046,7 +1079,7 @@ def install_instructions(project: Path, rel_path: str) -> dict:
 def install_host(host: str, home: str | Path | None = None,
                  project: str | Path | None = None,
                  python: str | None = None, script: str | None = None,
-                 dry_run: bool = False) -> dict:
+                 dry_run: bool = False, instructions: bool = True) -> dict:
     if host not in HOSTS:
         raise ValueError(f"unknown host {host}; choose from "
                          + ", ".join(sorted(HOSTS)))
@@ -1107,7 +1140,7 @@ def install_host(host: str, home: str | Path | None = None,
                                   f'"{python}" "{script}" hook')
         result["hooks_config"] = str(hook_path)
         result["hooks_added"] = installed["added"]
-    if spec.get("instructions"):
+    if instructions and spec.get("instructions"):
         result.update(install_instructions(project, spec["instructions"]))
     return result
 
@@ -1196,6 +1229,51 @@ def uninstall_host(host: str, home: Path | None = None,
                 path.write_text(new.rstrip() + "\n" if new.strip() else "")
                 removed.append("instructions")
     return {"host": host, "config": str(config), "removed": removed}
+
+
+def doctor_host(host: str, home: Path | None = None,
+                project: Path | None = None) -> dict:
+    """Validate that a host's CtxSeal registration is present and sane."""
+    if host not in HOSTS:
+        raise ValueError(f"unknown host {host!r}; see `ctxseal hosts`")
+    spec = HOSTS[host]
+    home = home or Path.home()
+    project = project or Path.cwd()
+    base = project if spec.get("project") else home
+    config = base / spec["path"]
+    checks = []
+    registered = False
+    detail = "config missing"
+    if config.exists():
+        text = config.read_text()
+        if spec["kind"] == "toml":
+            registered = "[mcp_servers.ctxseal]" in text
+        else:
+            try:
+                data = json.loads(text or "{}")
+                registered = any(
+                    isinstance(c, dict) and "ctxseal" in c
+                    for c in (data.get("mcpServers"), data.get("servers"),
+                              (data.get("mcp") or {}).get("servers"),
+                              data.get("mcp")))
+            except json.JSONDecodeError as exc:
+                detail = f"config is not valid JSON: {exc}"
+        detail = str(config)
+    checks.append({"check": "mcp registered", "ok": registered,
+                   "detail": detail})
+    if spec.get("hooks"):
+        hook_base = project if spec.get("hooks_project") else home
+        hook_path = hook_base / spec["hooks"]
+        hooks_ok = hook_path.exists() and "ctxseal" in hook_path.read_text()
+        checks.append({"check": "hooks installed", "ok": hooks_ok,
+                       "detail": str(hook_path)})
+    if spec.get("instructions"):
+        path = project / spec["instructions"]
+        block_ok = path.exists() and "ctxseal:start" in path.read_text()
+        checks.append({"check": "instruction block", "ok": block_ok,
+                       "detail": str(path)})
+    return {"host": host, "checks": checks,
+            "ok": all(c["ok"] for c in checks)}
 
 
 # -- MCP server (stdio, JSON-RPC) -------------------------------------------
@@ -1355,7 +1433,8 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("resume"); p.add_argument("seq", nargs="?", type=int)
     p = sub.add_parser("purge"); p.add_argument("label")
     p = sub.add_parser("stats"); p.add_argument("--bar", action="store_true")
-    sub.add_parser("verify"); sub.add_parser("doctor")
+    sub.add_parser("verify")
+    p = sub.add_parser("doctor"); p.add_argument("--host", choices=sorted(HOSTS))
     p = sub.add_parser("uninstall")
     p.add_argument("--host", choices=sorted(HOSTS))
     p.add_argument("--all-detected", action="store_true")
@@ -1374,6 +1453,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--host", choices=sorted(HOSTS))
     p.add_argument("--all-detected", action="store_true")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--no-instructions", action="store_true")
     args = parser.parse_args(argv)
     vault = Vault(args.db)
     try:
@@ -1397,7 +1477,9 @@ def main(argv: list[str] | None = None) -> int:
             targets = detected_hosts() if args.all_detected else [args.host]
             if not targets or targets == [None]:
                 parser.error("install needs --host or --all-detected")
-            out = [install_host(h, dry_run=args.dry_run) for h in targets]
+            out = [install_host(h, dry_run=args.dry_run,
+                                instructions=not args.no_instructions)
+                   for h in targets]
             print(json.dumps(out, ensure_ascii=False, indent=1))
             return 0
         if args.cmd == "batch":
@@ -1461,6 +1543,10 @@ def main(argv: list[str] | None = None) -> int:
             except Exception as exc:  # offline is not an error
                 out = {"current": VERSION, "latest": None,
                        "note": f"check failed: {exc}"}
+        elif args.cmd == "doctor" and args.host:
+            out = vault.doctor()
+            out["host"] = doctor_host(args.host)
+            out["ok"] = out["ok"] and out["host"]["ok"]
         else:
             out = vault.doctor()
         print(json.dumps(out, ensure_ascii=False, indent=1))

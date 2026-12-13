@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.5.0 — 2026-12-13
+- Fetch decompresses gzip/deflate (with decompressed-size cap) so sealed
+  pages are searchable text, not compressed bytes.
+- seal_run children get stdin=DEVNULL; they can no longer consume the
+  MCP protocol pipe.
+- Schema versioning with migration hook and future-vault refusal;
+  busy_timeout raised for concurrent first-open.
+- doctor --host validates a host registration; install --no-instructions.
+- SECURITY.md, issue templates, CI workflow example in ci/.
+
 ## 1.4.0 — 2026-12-13
 - Concurrency fix: BEGIN IMMEDIATE write transactions; parallel journal
   writers no longer lose entries or fork the hash chain (80/80 in test).

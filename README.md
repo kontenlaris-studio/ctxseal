@@ -7,7 +7,7 @@
 **Sealed context vault for coding agents — large tool output stays out of the
 context window, sealed locally under SHA-512.**
 
-![version](https://img.shields.io/badge/version-1.4.0-0A1931?style=for-the-badge&labelColor=FF7A00)
+![version](https://img.shields.io/badge/version-1.5.0-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![python](https://img.shields.io/badge/Python-3.10%2B-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![license](https://img.shields.io/badge/License-MIT-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![by](https://img.shields.io/badge/By-Kontenlaris%20Studio-0A1931?style=for-the-badge&labelColor=FF7A00)
@@ -55,6 +55,10 @@ Nothing leaves your machine except a URL fetch you explicitly ask for.
 - **Retention & backup** — `ctxseal prune --days 30`,
   `ctxseal export backup.db` (with SHA-512 sidecar) and
   `ctxseal import backup.db` (refuses a tampered backup).
+- **Schema-versioned vault** — migrations are explicit and a vault from a
+  newer CtxSeal is refused rather than silently corrupted.
+- **Host doctor** — `ctxseal doctor --host codex` validates the MCP
+  registration, hooks and instruction block in place.
 - **Binary-safe sealing** — files seal bit-for-bit; the manifest SHA-512
   matches the original file, binary included.
 - **Locked-down storage** — database mode `600` in a `700` directory.
@@ -212,7 +216,7 @@ for output that is large and whose answer is small.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v   # 28 tests
+python3 -m unittest discover -s tests -v   # 31 tests
 ```
 
 Covering dedup, tamper detection (chunk and journal), env scrubbing, output

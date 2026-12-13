@@ -9,7 +9,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from ctxseal import (HOSTS, Vault, detected_hosts, handle_hook,  # noqa: E402
                      install_host, install_hooks, redact_secrets,
-                     sha512_hex, stats_bar, uninstall_host)
+                     doctor_host, sha512_hex, stats_bar, uninstall_host)
 
 LOG = "\n".join(
     f"2026-12-13 INFO worker-{i % 7} processed job {i} in {i % 90}ms"
@@ -424,6 +424,54 @@ class CtxSealTest(unittest.TestCase):
             input=msgs, capture_output=True, text=True, timeout=30)
         reply = json.loads(proc.stdout.splitlines()[0])
         self.assertEqual(reply["result"]["protocolVersion"], "2025-06-18")
+
+    def test_fetch_decompresses_gzip(self):
+        import gzip
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = gzip.compress(b"hello gzip world " * 100)
+                self.send_response(200)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            data = Vault._fetch_pinned(
+                f"http://127.0.0.1:{server.server_port}/",
+                allow_private=True)
+            self.assertTrue(data.startswith(b"hello gzip world"))
+        finally:
+            server.shutdown()
+
+    def test_schema_version_guard(self):
+        self.vault.db.execute(
+            "UPDATE meta SET value='999' WHERE key='schema_version'")
+        with self.assertRaises(ValueError):
+            Vault(self.vault.path)
+
+    def test_doctor_host_and_no_instructions(self):
+        home = Path(self.tmp.name) / "home7"
+        project = Path(self.tmp.name) / "proj7"
+        home.mkdir(); project.mkdir()
+        install_host("codex", home=home, project=project,
+                     instructions=False)
+        self.assertFalse((project / "AGENTS.md").exists())
+        report = doctor_host("codex", home=home, project=project)
+        checks = {c["check"]: c["ok"] for c in report["checks"]}
+        self.assertTrue(checks["mcp registered"])
+        self.assertFalse(checks["instruction block"])
+        install_host("codex", home=home, project=project)
+        self.assertTrue(doctor_host("codex", home=home,
+                                    project=project)["ok"])
 
 
 if __name__ == "__main__":

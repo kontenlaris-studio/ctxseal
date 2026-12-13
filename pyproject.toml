@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ctxseal"
-version = "1.4.0"
+version = "1.5.0"
 description = "Sealed context vault for coding agents: large tool output stays out of the context window, sealed locally under SHA-512 with FTS5 search and an MCP server."
 readme = "README.md"
 license = { text = "MIT" }
