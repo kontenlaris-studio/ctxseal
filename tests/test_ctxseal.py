@@ -234,6 +234,111 @@ class CtxSealTest(unittest.TestCase):
         self.assertIn("ctxseal", data["mcpServers"])
         self.assertIn("gemini", detected_hosts(home))
 
+    def test_binary_seals_bit_for_bit(self):
+        import hashlib
+        data = bytes(range(256)) * 100
+        f = Path(self.tmp.name) / "bin.dat"
+        f.write_bytes(data)
+        out = self.vault.index_file(str(f))
+        self.assertEqual(out["raw_bytes"], len(data))
+        self.assertEqual(out["sha512"], hashlib.sha512(data).hexdigest())
+        self.assertTrue(self.vault.verify()["ok"])
+
+    def test_fetch_pinned_local_and_private_blocked(self):
+        import http.server
+        import threading
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/redir":
+                    self.send_response(302)
+                    self.send_header("Location", "/target")
+                    self.end_headers()
+                    return
+                body = b"pinned-ok " + self.headers.get("Host", "").encode()
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}/redir"
+            data = Vault._fetch_pinned(url, allow_private=True)
+            self.assertTrue(data.startswith(b"pinned-ok 127.0.0.1"))
+            with self.assertRaises(ValueError):
+                Vault._fetch_pinned(url)  # private target refused
+        finally:
+            server.shutdown()
+
+    def test_instructions_block_idempotent(self):
+        home = Path(self.tmp.name) / "home3"
+        project = Path(self.tmp.name) / "proj3"
+        project.mkdir(parents=True)
+        (project / "AGENTS.md").write_text("# My rules\n\nBe nice.\n")
+        first = install_host("codex", home=home, project=project)
+        second = install_host("codex", home=home, project=project)
+        text = (project / "AGENTS.md").read_text()
+        self.assertTrue(first["instructions_changed"])
+        self.assertFalse(second["instructions_changed"])
+        self.assertIn("Be nice.", text)
+        self.assertEqual(text.count("ctxseal:start"), 1)
+
+    def test_every_host_config_launches_mcp(self):
+        home = Path(self.tmp.name) / "home4"
+        project = Path(self.tmp.name) / "proj4"
+        home.mkdir(); project.mkdir()
+        script = str(Path(__file__).resolve().parent.parent / "ctxseal.py")
+        msgs = "\n".join(json.dumps(m) for m in [
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize"},
+            {"jsonrpc": "2.0", "id": 2, "method": "tools/list"}]) + "\n"
+        for host in HOSTS:
+            result = install_host(host, home=home, project=project,
+                                  python=sys.executable, script=script)
+            config = Path(result["config"])
+            if result["kind"] == "toml":
+                argv = [sys.executable, script, "mcp"]
+                self.assertIn("[mcp_servers.ctxseal]", config.read_text())
+            elif result["kind"] == "opencode":
+                argv = json.loads(config.read_text())["mcp"]["ctxseal"]["command"]
+            elif result["kind"] == "vscode":
+                entry = json.loads(config.read_text())["servers"]["ctxseal"]
+                argv = [entry["command"], *entry["args"]]
+            elif result["kind"] == "zcode":
+                entry = json.loads(config.read_text())["mcp"]["servers"]["ctxseal"]
+                argv = [entry["command"], *entry["args"]]
+            else:
+                entry = json.loads(config.read_text())["mcpServers"]["ctxseal"]
+                argv = [entry["command"], *entry["args"]]
+            proc = subprocess.run(argv, input=msgs, capture_output=True,
+                                  text=True, timeout=30,
+                                  env={**os.environ,
+                                       "CTXSEAL_DB": str(
+                                           Path(self.tmp.name) / "h.db")})
+            replies = [json.loads(l) for l in proc.stdout.splitlines()]
+            self.assertEqual(len(replies[1]["result"]["tools"]), 10, host)
+
+    def test_windows_paths_quoted(self):
+        home = Path(self.tmp.name) / "home5"
+        result = install_host(
+            "codex", home=home, project=Path(self.tmp.name),
+            python=r"C:\Program Files\Python\python.exe",
+            script=r"C:\Users\a b\ctxseal.py")
+        text = Path(result["config"]).read_text()
+        self.assertIn(r'"C:\\Program Files\\Python\\python.exe"', text)
+        claude = install_host(
+            "claude-code", home=home, project=Path(self.tmp.name),
+            python=r"C:\Program Files\Python\python.exe",
+            script=r"C:\Users\a b\ctxseal.py")
+        hooks = json.loads((home / ".claude/settings.json").read_text())
+        command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+        self.assertTrue(command.startswith('"C:'), command)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -7,7 +7,7 @@
 **Sealed context vault for coding agents — large tool output stays out of the
 context window, sealed locally under SHA-512.**
 
-![version](https://img.shields.io/badge/version-1.2.0-0A1931?style=for-the-badge&labelColor=FF7A00)
+![version](https://img.shields.io/badge/version-1.3.0-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![python](https://img.shields.io/badge/Python-3.10%2B-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![license](https://img.shields.io/badge/License-MIT-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![by](https://img.shields.io/badge/By-Kontenlaris%20Studio-0A1931?style=for-the-badge&labelColor=FF7A00)
@@ -39,8 +39,12 @@ Nothing leaves your machine except a URL fetch you explicitly ask for.
 - **Hardened execution** — commands run as argv with **no shell**, a
   scrubbed environment (allowlist only, secrets do not leak in), a timeout,
   and a capped reply.
-- **SSRF-guarded fetch** — only public http(s) addresses; private, loopback
-  and link-local targets are refused, including across redirects.
+- **SSRF-guarded, IP-pinned fetch** — only public http(s) addresses;
+  private, loopback and link-local targets are refused, including across
+  redirects, and the connection goes to the validated IP so DNS rebinding
+  cannot swap it between check and connect.
+- **Binary-safe sealing** — files seal bit-for-bit; the manifest SHA-512
+  matches the original file, binary included.
 - **Locked-down storage** — database mode `600` in a `700` directory.
 
 Honest boundary: SHA-512 is a hash, not encryption. It proves integrity and,
@@ -51,6 +55,9 @@ confidentiality at rest, put the database on an encrypted volume.
 ## Quick start
 
 ```sh
+pip install git+https://github.com/kontenlaris-studio/ctxseal
+# or: pipx install git+https://github.com/kontenlaris-studio/ctxseal
+# or clone and run python3 ctxseal.py — same single file either way
 git clone https://github.com/kontenlaris-studio/ctxseal
 cd ctxseal
 
@@ -157,10 +164,14 @@ python3 ctxseal.py hosts                       # full list
 | ZCode | `~/.zcode/cli/config.json` (`mcp.servers`) | MCP tools |
 
 Config paths and shapes were checked against host documentation in
-December 2026 and are covered by shape tests for all 12 hosts; they have
-not all been live-tested inside each host. Automatic prevention hooks need
-a host hook contract, so today they run on Claude Code and Muse Code;
-everywhere else the agent calls the `seal_*` tools itself.
+December 2026, are covered by shape tests for all 12 hosts, and every
+generated config is proven to launch a working MCP server by a handshake
+test. They have not all been live-tested inside each host. Automatic
+prevention hooks need a host hook contract, so today they run on Claude
+Code and Muse Code; everywhere else the installer also writes a marked
+CtxSeal block into the host's instruction file (`AGENTS.md`, `GEMINI.md`,
+`QWEN.md`, `.github/muse-instructions.md`, …) telling the agent to use
+the `seal_*` tools for large output.
 
 ## How it works
 
@@ -189,7 +200,7 @@ for output that is large and whose answer is small.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v   # 17 tests
+python3 -m unittest discover -s tests -v   # 22 tests
 ```
 
 Covering dedup, tamper detection (chunk and journal), env scrubbing, output

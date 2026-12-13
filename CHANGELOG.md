@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.3.0 — 2026-12-13
+- Binary-safe sealing: files seal bit-for-bit, manifest SHA-512 matches the
+  original (previously binary input was force-decoded as text).
+- IP-pinned fetch: connection goes to the validated IP, closing the DNS
+  rebinding window; TLS still verifies against the hostname.
+- Installer writes a marked CtxSeal block into each host's instruction
+  file (AGENTS.md / GEMINI.md / QWEN.md / muse-instructions / …).
+- Handshake test: every generated host config launches a working MCP
+  server. Windows path quoting for hook commands and Codex TOML.
+- Packaging: pyproject.toml, `pip install` / `pipx install`, `ctxseal`
+  console command.
+
 ## 1.2.0 — 2026-12-13
 - Host installers for 12 coding agents: Claude Code, Codex, Gemini CLI,
   Qwen Code, Pi, OMP, OpenCode, Copilot CLI, Kiro, VS Code, ZCode, and

@@ -29,7 +29,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import http.client
 import ipaddress
+import ssl
 import json
 import os
 import re
@@ -39,11 +41,10 @@ import subprocess
 import sys
 import time
 import urllib.parse
-import urllib.request
 import zlib
 from pathlib import Path
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 CHUNK_BYTES = 4096
 SNIPPET_BYTES = 800
 STATE_BUDGET = 2048
@@ -142,34 +143,43 @@ class Vault:
 
     # -- chunking ---------------------------------------------------------
     @staticmethod
-    def chunk_text(text: str) -> list[tuple[str, str]]:
+    def chunk_bytes(data: bytes) -> list[tuple[bytes, str]]:
         """Lossless partition into <=CHUNK_BYTES pieces with heading context.
 
-        Joining the pieces reproduces the input exactly, which is what makes
-        the source SHA-512 manifest verifiable from the stored chunks.
+        Works on raw bytes, so binary input seals bit-for-bit and the source
+        SHA-512 manifest matches the original file exactly.
         """
-        pieces: list[tuple[str, str]] = []
-        buf, heading = "", ""
-        for line in text.splitlines(keepends=True):
-            if _HEADING.match(line):
-                heading = line.strip()[:200]
-            while len(line.encode()) > CHUNK_BYTES:
-                head, line = line[:CHUNK_BYTES // 2], line[CHUNK_BYTES // 2:]
+        pieces: list[tuple[bytes, str]] = []
+        buf, heading = b"", ""
+        for line in data.splitlines(keepends=True):
+            text_line = line.decode("utf-8", "replace")
+            if _HEADING.match(text_line):
+                heading = text_line.strip()[:200]
+            while len(line) > CHUNK_BYTES:
+                head, line = line[:CHUNK_BYTES], line[CHUNK_BYTES:]
                 if buf:
                     pieces.append((buf, heading))
-                    buf = ""
+                    buf = b""
                 pieces.append((head, heading))
-            if len((buf + line).encode()) > CHUNK_BYTES and buf:
+            if len(buf) + len(line) > CHUNK_BYTES and buf:
                 pieces.append((buf, heading))
-                buf = ""
+                buf = b""
             buf += line
         if buf or not pieces:
             pieces.append((buf, heading))
         return pieces
 
+    @staticmethod
+    def chunk_text(text: str) -> list[tuple[str, str]]:
+        return [(piece.decode("utf-8", "replace"), heading)
+                for piece, heading in
+                Vault.chunk_bytes(text.encode("utf-8", "replace"))]
+
     # -- index ------------------------------------------------------------
     def index_text(self, label: str, text: str, kind: str = "text") -> dict:
-        raw = text.encode("utf-8", "replace")
+        return self.index_bytes(label, text.encode("utf-8", "replace"), kind)
+
+    def index_bytes(self, label: str, raw: bytes, kind: str = "bytes") -> dict:
         digest = sha512_hex(raw)
         signature = self._sign(f"{label}\0{digest}".encode())
         existing = self.db.execute(
@@ -186,10 +196,10 @@ class Vault:
             (label, kind, len(raw), digest, signature, _now()),
         )
         source_id = cur.lastrowid
-        pieces = self.chunk_text(text)
+        pieces = self.chunk_bytes(raw)
         new_chunks = 0
-        for seq, (piece, heading) in enumerate(pieces):
-            piece_raw = piece.encode("utf-8", "replace")
+        for seq, (piece_raw, heading) in enumerate(pieces):
+            piece = piece_raw.decode("utf-8", "replace")
             chunk_hash = sha512_hex(piece_raw)
             cur = self.db.execute(
                 "INSERT OR IGNORE INTO chunks(hash,body,raw_bytes) VALUES(?,?,?)",
@@ -221,8 +231,7 @@ class Vault:
 
     def index_file(self, path: str, label: str | None = None) -> dict:
         data = Path(path).expanduser().read_bytes()
-        return self.index_text(label or path,
-                               data.decode("utf-8", "replace"), "file")
+        return self.index_bytes(label or path, data, "file")
 
     def _delete_source(self, source_id: int) -> None:
         rows = self.db.execute(
@@ -355,7 +364,7 @@ class Vault:
             exit_code = -1
         text = out.decode("utf-8", "replace")
         label = label or "cmd:" + " ".join(argv)[:120]
-        sealed = self.index_text(label, text, "command")
+        sealed = self.index_bytes(label, out, "command")
         result = {"argv": argv, "exit_code": exit_code,
                   "seconds": round(time.time() - started, 3),
                   "raw_bytes": len(out), "sha512": sealed["sha512"],
@@ -375,38 +384,78 @@ class Vault:
         self._event("run", len(out), returned)
         return result
 
-    # -- fetch (explicit, SSRF-guarded) ------------------------------------
+    # -- fetch (explicit, SSRF-guarded, IP-pinned) -------------------------
     @staticmethod
-    def _check_public_host(host: str) -> None:
-        for info in socket.getaddrinfo(host, None):
-            ip = ipaddress.ip_address(info[4][0])
-            if (ip.is_private or ip.is_loopback or ip.is_link_local
-                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
-                raise ValueError(f"refusing non-public address for {host}")
+    def _resolve_public(host: str, port: int,
+                        allow_private: bool = False) -> str:
+        """Resolve once, validate every address, return the pinned IP.
 
-    def fetch(self, url: str, label: str | None = None) -> dict:
+        Connecting to the validated IP (not re-resolving the name) closes
+        the DNS-rebinding TOCTOU window between check and connect.
+        """
+        infos = socket.getaddrinfo(host, port, proto=socket.IPPROTO_TCP)
+        if not infos:
+            raise ValueError(f"cannot resolve {host}")
+        for info in infos:
+            ip = ipaddress.ip_address(info[4][0])
+            if not allow_private and (
+                    ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast
+                    or ip.is_unspecified):
+                raise ValueError(f"refusing non-public address for {host}")
+        return infos[0][4][0]
+
+    @classmethod
+    def _fetch_pinned(cls, url: str, allow_private: bool = False,
+                      redirects: int = 5) -> bytes:
         parsed = urllib.parse.urlparse(url)
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise ValueError("only http(s) URLs with a host are allowed")
-        self._check_public_host(parsed.hostname)
-
-        class Guard(urllib.request.HTTPRedirectHandler):
-            def redirect_request(self, req, fp, code, msg, headers, newurl):
-                host = urllib.parse.urlparse(newurl).hostname
-                if host:
-                    Vault._check_public_host(host)
-                return super().redirect_request(req, fp, code, msg,
-                                                headers, newurl)
-
-        opener = urllib.request.build_opener(Guard)
-        req = urllib.request.Request(
-            url, headers={"User-Agent": f"CtxSeal/{VERSION}"})
-        with opener.open(req, timeout=30) as resp:
+        host = parsed.hostname
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        pinned_ip = cls._resolve_public(host, port, allow_private)
+        path = parsed.path or "/"
+        if parsed.query:
+            path += "?" + parsed.query
+        host_header = f"[{host}]" if ":" in host else host
+        if parsed.port:
+            host_header += f":{parsed.port}"
+        if parsed.scheme == "https":
+            context = ssl.create_default_context()
+            raw_sock = socket.create_connection((pinned_ip, port), timeout=30)
+            sock = context.wrap_socket(raw_sock, server_hostname=host)
+            conn = http.client.HTTPSConnection(host, port, timeout=30)
+            conn.sock = sock
+        else:
+            conn = http.client.HTTPConnection(pinned_ip, port, timeout=30)
+        try:
+            conn.request("GET", path, headers={
+                "Host": host_header,
+                "User-Agent": f"CtxSeal/{VERSION}",
+                "Accept-Encoding": "identity",
+                "Connection": "close",
+            })
+            resp = conn.getresponse()
+            if resp.status in (301, 302, 303, 307, 308):
+                location = resp.getheader("Location")
+                resp.read()
+                if not location or redirects <= 0:
+                    raise ValueError("redirect without location or too many")
+                return cls._fetch_pinned(
+                    urllib.parse.urljoin(url, location),
+                    allow_private, redirects - 1)
+            if resp.status != 200:
+                raise ValueError(f"fetch failed: HTTP {resp.status}")
             data = resp.read(MAX_FETCH_BYTES + 1)
+        finally:
+            conn.close()
         if len(data) > MAX_FETCH_BYTES:
             raise ValueError("response exceeds 10 MiB cap")
-        return self.index_text(label or url,
-                               data.decode("utf-8", "replace"), "url")
+        return data
+
+    def fetch(self, url: str, label: str | None = None) -> dict:
+        data = self._fetch_pinned(url)
+        return self.index_bytes(label or url, data, "url")
 
     # -- journal / resume ---------------------------------------------------
     def journal_add(self, kind: str, payload: str) -> dict:
@@ -731,19 +780,31 @@ def install_hooks(settings_path: str, command: str) -> dict:
 # are the integration.
 HOSTS = {
     "claude-code": {"path": ".claude/.mcp.json", "kind": "mcpServers",
-                    "hooks": ".claude/settings.json"},
-    "codex": {"path": ".codex/config.toml", "kind": "toml"},
-    "gemini": {"path": ".gemini/settings.json", "kind": "mcpServers"},
-    "qwen": {"path": ".qwen/settings.json", "kind": "mcpServers"},
-    "pi": {"path": ".pi/agent/mcp.json", "kind": "mcpServers"},
-    "omp": {"path": ".omp/agent/mcp.json", "kind": "mcpServers"},
-    "opencode": {"path": ".config/opencode/opencode.json", "kind": "opencode"},
-    "copilot-cli": {"path": ".copilot/mcp-config.json", "kind": "mcpServers"},
-    "kiro": {"path": ".kiro/settings/mcp.json", "kind": "mcpServers"},
-    "vscode": {"path": ".vscode/mcp.json", "kind": "vscode", "project": True},
-    "zcode": {"path": ".zcode/cli/config.json", "kind": "zcode"},
+                    "hooks": ".claude/settings.json",
+                    "instructions": "CLAUDE.md"},
+    "codex": {"path": ".codex/config.toml", "kind": "toml",
+              "instructions": "AGENTS.md"},
+    "gemini": {"path": ".gemini/settings.json", "kind": "mcpServers",
+               "instructions": "GEMINI.md"},
+    "qwen": {"path": ".qwen/settings.json", "kind": "mcpServers",
+             "instructions": "QWEN.md"},
+    "pi": {"path": ".pi/agent/mcp.json", "kind": "mcpServers",
+           "instructions": "AGENTS.md"},
+    "omp": {"path": ".omp/agent/mcp.json", "kind": "mcpServers",
+            "instructions": "AGENTS.md"},
+    "opencode": {"path": ".config/opencode/opencode.json", "kind": "opencode",
+                 "instructions": "AGENTS.md"},
+    "copilot-cli": {"path": ".copilot/mcp-config.json", "kind": "mcpServers",
+                    "instructions": ".github/muse-instructions.md"},
+    "kiro": {"path": ".kiro/settings/mcp.json", "kind": "mcpServers",
+             "instructions": ".kiro/steering/ctxseal.md"},
+    "vscode": {"path": ".vscode/mcp.json", "kind": "vscode", "project": True,
+               "instructions": ".github/muse-instructions.md"},
+    "zcode": {"path": ".zcode/cli/config.json", "kind": "zcode",
+              "instructions": "AGENTS.md"},
     "muse-code": {"path": ".mcp.json", "kind": "mcpServers", "project": True,
-                  "hooks": ".muse/hooks.json", "hooks_project": True},
+                  "hooks": ".muse/hooks.json", "hooks_project": True,
+                  "instructions": "AGENTS.md"},
 }
 
 
@@ -768,6 +829,42 @@ def _merge_json(path: Path, mutate) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(existing, indent=2) + "\n")
     return True
+
+
+INSTRUCTION_BLOCK = """<!-- ctxseal:start -->
+## CtxSeal: keep large output out of context
+
+- Before reading a file over ~16 KiB whole, fetching a URL, or running a
+  command with large output (logs, test suites, `git log`, JSON APIs),
+  use the CtxSeal MCP tools instead: `seal_index` / `seal_fetch` /
+  `seal_run` / `seal_batch` seal the full output locally under SHA-512,
+  then `seal_search` returns only the small snippets you need.
+- Record important decisions with `seal_journal`; restore session state
+  with `seal_resume` after compaction.
+- Never paste sealed content back in full; search it.
+<!-- ctxseal:end -->
+"""
+
+
+def install_instructions(project: Path, rel_path: str) -> dict:
+    """Insert/update the marked CtxSeal block in a host instruction file."""
+    path = project / rel_path
+    existing = path.read_text() if path.exists() else ""
+    start = existing.find("<!-- ctxseal:start -->")
+    end = existing.find("<!-- ctxseal:end -->")
+    if start >= 0 and end > start:
+        updated = (existing[:start] + INSTRUCTION_BLOCK.rstrip()
+                   + existing[end + len("<!-- ctxseal:end -->"):])
+    else:
+        updated = existing.rstrip() + ("\n\n" if existing.strip() else "") \
+            + INSTRUCTION_BLOCK
+    if updated == existing:
+        return {"instructions": str(path), "instructions_changed": False}
+    if path.exists():
+        path.with_suffix(path.suffix + ".ctxseal-bak").write_text(existing)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(updated)
+    return {"instructions": str(path), "instructions_changed": True}
 
 
 def install_host(host: str, home: str | Path | None = None,
@@ -799,8 +896,9 @@ def install_host(host: str, home: str | Path | None = None,
             if path.exists():
                 path.with_suffix(".toml.ctxseal-bak").write_text(text)
             path.parent.mkdir(parents=True, exist_ok=True)
-            block = (f'\n[mcp_servers.ctxseal]\ncommand = "{python}"\n'
-                     f'args = ["{script}", "mcp"]\n')
+            block = ("\n[mcp_servers.ctxseal]\n"
+                     f"command = {json.dumps(python)}\n"
+                     f"args = [{json.dumps(script)}, \"mcp\"]\n")
             path.write_text(text + block)
             result["changed"] = True
     elif kind == "opencode":
@@ -830,9 +928,11 @@ def install_host(host: str, home: str | Path | None = None,
         hook_base = project if spec.get("hooks_project") else home
         hook_path = hook_base / spec["hooks"]
         installed = install_hooks(str(hook_path),
-                                  f"{python} {script} hook")
+                                  f'"{python}" "{script}" hook')
         result["hooks_config"] = str(hook_path)
         result["hooks_added"] = installed["added"]
+    if spec.get("instructions"):
+        result.update(install_instructions(project, spec["instructions"]))
     return result
 
 
@@ -1022,7 +1122,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.cmd == "hook":
             return run_hook(vault)
         if args.cmd == "install-hooks":
-            command = f"{sys.executable} {Path(__file__).resolve()} hook"
+            command = f'"{sys.executable}" "{Path(__file__).resolve()}" hook'
             out = install_hooks(args.settings, command)
             print(json.dumps(out, ensure_ascii=False, indent=1))
             return 0
