@@ -7,8 +7,9 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from ctxseal import (HOSTS, Vault, detected_hosts, handle_hook,
-                     install_host, install_hooks, sha512_hex, stats_bar)  # noqa: E402
+from ctxseal import (HOSTS, Vault, detected_hosts, handle_hook,  # noqa: E402
+                     install_host, install_hooks, redact_secrets,
+                     sha512_hex, stats_bar, uninstall_host)
 
 LOG = "\n".join(
     f"2026-12-13 INFO worker-{i % 7} processed job {i} in {i % 90}ms"
@@ -338,6 +339,91 @@ class CtxSealTest(unittest.TestCase):
         hooks = json.loads((home / ".claude/settings.json").read_text())
         command = hooks["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
         self.assertTrue(command.startswith('"C:'), command)
+
+    def test_concurrent_journal_chain_intact(self):
+        import threading
+        db = str(Path(self.tmp.name) / "conc.db")
+
+        def writer(n):
+            vault = Vault(db)
+            for i in range(20):
+                vault.journal_add("note", f"w{n}-{i}")
+            vault.close()
+
+        threads = [threading.Thread(target=writer, args=(n,))
+                   for n in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        verdict = Vault(db).verify()
+        self.assertEqual(verdict["journal_entries"], 80)
+        self.assertTrue(verdict["ok"], verdict)
+
+    def test_run_output_cap_truncates(self):
+        out = self.vault.run(
+            [sys.executable, "-c", "print('x' * 100000)"],
+            max_bytes=10000)
+        self.assertTrue(out["truncated"])
+        self.assertLessEqual(out["raw_bytes"], 10000)
+
+    def test_secret_redaction(self):
+        text, count = redact_secrets(
+            "key sk-abcdefghijklmnopqrstuvwxyz012345 and "
+            "api_key=supersecretvalue123 Bearer abcdefghijklmnopqrstuvwxyz")
+        self.assertGreaterEqual(count, 3)
+        self.assertNotIn("supersecretvalue123", text)
+        out = self.vault.index_text("secret-doc",
+                                    "token ghp_" + "A" * 36)
+        self.assertEqual(out["redactions"], 1)
+        hits = self.vault.search(["token"])["hits"]
+        self.assertNotIn("ghp_", hits[0]["snippet"])
+
+    def test_uninstall_removes_only_ctxseal(self):
+        home = Path(self.tmp.name) / "home6"
+        project = Path(self.tmp.name) / "proj6"
+        home.mkdir(); project.mkdir()
+        (project / "AGENTS.md").write_text("# Mine\n")
+        install_host("codex", home=home, project=project)
+        install_host("claude-code", home=home, project=project)
+        out = uninstall_host("codex", home=home, project=project)
+        self.assertIn("mcp", out["removed"])
+        self.assertNotIn("ctxseal", (home / ".codex/config.toml").read_text())
+        self.assertIn("# Mine", (project / "AGENTS.md").read_text())
+        self.assertNotIn("ctxseal:start", (project / "AGENTS.md").read_text())
+        out = uninstall_host("claude-code", home=home, project=project)
+        self.assertIn("hooks", out["removed"])
+        settings = json.loads((home / ".claude/settings.json").read_text())
+        self.assertNotIn("ctxseal", json.dumps(settings))
+
+    def test_prune_and_export_import(self):
+        self.vault.index_text("old-doc", "ancient content here")
+        self.vault.db.execute(
+            "UPDATE sources SET created_at=created_at-40*86400"
+            " WHERE label='old-doc'")
+        self.vault.index_text("new-doc", "fresh content here")
+        out = self.vault.prune(30)
+        self.assertEqual(out["pruned_sources"], ["old-doc"])
+        dest = str(Path(self.tmp.name) / "backup.db")
+        exported = self.vault.export(dest)
+        self.assertTrue(Path(dest + ".sha512").exists())
+        restored = Vault.import_backup(
+            dest, str(Path(self.tmp.name) / "restored.db"))
+        self.assertTrue(restored["verify_ok"])
+        Path(dest).write_bytes(Path(dest).read_bytes() + b"tamper")
+        with self.assertRaises(ValueError):
+            Vault.import_backup(dest, str(Path(self.tmp.name) / "x.db"))
+
+    def test_mcp_protocol_negotiation(self):
+        msgs = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize",
+                           "params": {"protocolVersion": "2025-06-18"}}) + "\n"
+        proc = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve().parent.parent
+                                 / "ctxseal.py"),
+             "--db", str(Path(self.tmp.name) / "m.db"), "mcp"],
+            input=msgs, capture_output=True, text=True, timeout=30)
+        reply = json.loads(proc.stdout.splitlines()[0])
+        self.assertEqual(reply["result"]["protocolVersion"], "2025-06-18")
 
 
 if __name__ == "__main__":

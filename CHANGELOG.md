@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.4.0 — 2026-12-13
+- Concurrency fix: BEGIN IMMEDIATE write transactions; parallel journal
+  writers no longer lose entries or fork the hash chain (80/80 in test).
+- Bounded run capture: output streams into a 64 MiB cap, runaway
+  processes are killed, capture sealed with truncated=true.
+- Secret redaction before text sealing (keys/tokens/JWT/bearer/private
+  keys), CTXSEAL_REDACT=0 to disable; files remain bit-for-bit.
+- uninstall per host (MCP entry + hooks + instruction block), upgrade
+  --check, prune --days, export/import with SHA-512 sidecar verification.
+- MCP protocol version negotiation; broader hook dump patterns
+  (grep -r, docker/kubectl logs, journalctl, ls -R, find).
+
 ## 1.3.0 — 2026-12-13
 - Binary-safe sealing: files seal bit-for-bit, manifest SHA-512 matches the
   original (previously binary input was force-decoded as text).

@@ -37,19 +37,22 @@ import os
 import re
 import socket
 import sqlite3
+import signal
 import subprocess
+import threading
 import sys
 import time
 import urllib.parse
 import zlib
 from pathlib import Path
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 CHUNK_BYTES = 4096
 SNIPPET_BYTES = 800
 STATE_BUDGET = 2048
 OUTPUT_CAP = 4096
 MAX_FETCH_BYTES = 10 * 1024 * 1024
+MAX_RUN_BYTES = 64 * 1024 * 1024
 RRF_K = 60
 ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TERM", "USER", "SHELL")
 _HEADING = re.compile(r"^#{1,6}\s+.*$", re.M)
@@ -58,6 +61,43 @@ _WORD = re.compile(r"[A-Za-z0-9_./:-]{2,}")
 
 def sha512_hex(data: bytes) -> str:
     return hashlib.sha512(data).hexdigest()
+
+
+_SECRET_PATTERNS = [
+    ("private-key", re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        re.S)),
+    ("openai-key", re.compile(r"\bsk-(?:ant-)?[A-Za-z0-9_-]{16,}\b")),
+    ("github-token", re.compile(r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b"
+                                r"|\bgithub_pat_[A-Za-z0-9_]{20,}\b")),
+    ("aws-key", re.compile(r"\bAKIA[A-Z0-9]{16}\b")),
+    ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"
+                       r"\.[A-Za-z0-9_-]{10,}\b")),
+    ("bearer", re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{16,}")),
+    ("assignment", re.compile(
+        r"(?i)\b(api[_-]?key|access[_-]?token|secret|password|passwd)"
+        r"(\s*[:=]\s*)[^\s'\"]{8,}")),
+]
+
+
+def redact_secrets(text: str) -> tuple[str, int]:
+    """Mask obvious secrets before sealing. CTXSEAL_REDACT=0 disables.
+
+    Applied to text paths (index_text, run output, hook output, journal).
+    index_file/index_bytes stay bit-for-bit: redacting them would break
+    the manifest-equals-original guarantee.
+    """
+    if os.environ.get("CTXSEAL_REDACT") == "0":
+        return text, 0
+    total = 0
+    for kind, pattern in _SECRET_PATTERNS:
+        def repl(match, kind=kind):
+            if kind == "assignment":
+                return f"{match.group(1)}{match.group(2)}[REDACTED:{kind}]"
+            return f"[REDACTED:{kind}]"
+        text, count = pattern.subn(repl, text)
+        total += count
+    return text, total
 
 
 def _now() -> float:
@@ -83,7 +123,8 @@ class Vault:
             os.chmod(self.path.parent, 0o700)
         except OSError:
             pass
-        self.db = sqlite3.connect(str(self.path))
+        self.db = sqlite3.connect(str(self.path), isolation_level=None,
+                                  check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA journal_mode=WAL")
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -126,7 +167,21 @@ class Vault:
                 body, heading, content='', tokenize='trigram');
             """
         )
-        self.db.commit()
+    def _write_txn(self):
+        """Context manager: BEGIN IMMEDIATE so concurrent writers queue
+        instead of forking the journal chain or losing index writes."""
+        vault = self
+
+        class Txn:
+            def __enter__(self):
+                vault.db.execute("BEGIN IMMEDIATE")
+                return vault
+
+            def __exit__(self, exc_type, *exc):
+                vault.db.execute("ROLLBACK" if exc_type else "COMMIT")
+                return False
+
+        return Txn()
 
     def close(self) -> None:
         try:
@@ -177,9 +232,17 @@ class Vault:
 
     # -- index ------------------------------------------------------------
     def index_text(self, label: str, text: str, kind: str = "text") -> dict:
-        return self.index_bytes(label, text.encode("utf-8", "replace"), kind)
+        text, redactions = redact_secrets(text)
+        out = self.index_bytes(label, text.encode("utf-8", "replace"), kind)
+        out["redactions"] = redactions
+        return out
 
     def index_bytes(self, label: str, raw: bytes, kind: str = "bytes") -> dict:
+        with self._write_txn():
+            return self._index_bytes_locked(label, raw, kind)
+
+    def _index_bytes_locked(self, label: str, raw: bytes,
+                            kind: str = "bytes") -> dict:
         digest = sha512_hex(raw)
         signature = self._sign(f"{label}\0{digest}".encode())
         existing = self.db.execute(
@@ -221,7 +284,6 @@ class Vault:
                     "INSERT INTO fts_trigram(rowid,body,heading) VALUES(?,?,?)",
                     (rowid, piece, heading),
                 )
-        self.db.commit()
         reply = (f"sealed {label}: {len(raw)} B in {len(pieces)} chunk(s), "
                  f"{new_chunks} new, sha512 {digest[:16]}…")
         self._event("index", len(raw), len(reply.encode()))
@@ -256,16 +318,81 @@ class Vault:
             "DELETE FROM chunks WHERE hash NOT IN"
             " (SELECT chunk_hash FROM source_chunks)"
         )
-        self.db.commit()
 
     def purge(self, label: str) -> dict:
         row = self.db.execute(
             "SELECT id FROM sources WHERE label=?", (label,)).fetchone()
         if not row:
             return {"label": label, "purged": False}
-        self._delete_source(row["id"])
+        with self._write_txn():
+            self._delete_source(row["id"])
         self.db.execute("VACUUM")
         return {"label": label, "purged": True}
+
+    def prune(self, older_than_days: float) -> dict:
+        """Delete sources and events older than the retention window."""
+        cutoff = _now() - older_than_days * 86400
+        rows = self.db.execute(
+            "SELECT id, label FROM sources WHERE created_at<?",
+            (cutoff,)).fetchall()
+        with self._write_txn():
+            for row in rows:
+                self._delete_source(row["id"])
+            cur = self.db.execute("DELETE FROM events WHERE ts<?", (cutoff,))
+            events = cur.rowcount
+        self.db.execute("VACUUM")
+        return {"pruned_sources": [r["label"] for r in rows],
+                "pruned_events": events,
+                "db_bytes": self.path.stat().st_size
+                if self.path.exists() else 0}
+
+    def export(self, dest: str) -> dict:
+        """Consistent backup via SQLite backup API + SHA-512 sidecar."""
+        dest_path = Path(dest).expanduser()
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        target = sqlite3.connect(str(dest_path))
+        try:
+            self.db.backup(target)
+        finally:
+            target.close()
+        os.chmod(dest_path, 0o600)
+        digest = sha512_hex(dest_path.read_bytes())
+        sidecar = dest_path.with_suffix(dest_path.suffix + ".sha512")
+        sidecar.write_text(digest + "  " + dest_path.name + "\n")
+        return {"exported": str(dest_path), "sha512": digest,
+                "bytes": dest_path.stat().st_size}
+
+    @classmethod
+    def import_backup(cls, src: str, dest_db: str | None = None) -> dict:
+        """Restore a backup after verifying its SHA-512 sidecar."""
+        src_path = Path(src).expanduser()
+        sidecar = src_path.with_suffix(src_path.suffix + ".sha512")
+        if sidecar.exists():
+            expected = sidecar.read_text().split()[0]
+            actual = sha512_hex(src_path.read_bytes())
+            if actual != expected:
+                raise ValueError("backup SHA-512 mismatch; refusing import")
+        dest = Path(dest_db or os.environ.get("CTXSEAL_DB")
+                    or Path.home() / ".ctxseal" / "context.db").expanduser()
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        if dest.exists():
+            backup = dest.with_suffix(".db.pre-import-bak")
+            backup.write_bytes(dest.read_bytes())
+        source = sqlite3.connect(str(src_path))
+        target = sqlite3.connect(str(dest))
+        try:
+            source.backup(target)
+        finally:
+            source.close()
+            target.close()
+        os.chmod(dest, 0o600)
+        vault = cls(dest)
+        try:
+            verdict = vault.verify()
+        finally:
+            vault.close()
+        return {"imported": str(dest), "verify_ok": verdict["ok"],
+                "problems": verdict["problems"]}
 
     # -- search -----------------------------------------------------------
     @staticmethod
@@ -341,41 +468,82 @@ class Vault:
     # -- run (Code Mode, hardened) ----------------------------------------
     def run(self, argv: list[str], query: str | None = None,
             timeout: int = 120, extra_env: dict | None = None,
-            label: str | None = None) -> dict:
+            label: str | None = None, max_bytes: int | None = None) -> dict:
         """Run argv without a shell, scrubbed environment, capped reply.
 
-        Full output is sealed into the vault; the caller gets the exit code,
-        the SHA-512 of the output, and either search hits (with `query`) or
-        a head/tail excerpt within OUTPUT_CAP.
+        Output streams into a bounded buffer (default 64 MiB); a process
+        that exceeds the cap is killed and what was captured is sealed with
+        truncated=True. Secrets in the output are redacted before sealing
+        unless CTXSEAL_REDACT=0.
         """
         if not argv:
             raise ValueError("empty command")
         timeout = max(1, min(int(timeout), 600))
+        cap = max_bytes or int(os.environ.get(
+            "CTXSEAL_MAX_RUN_BYTES", MAX_RUN_BYTES))
         env = {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
         env.update(extra_env or {})
         started = time.time()
+        proc = subprocess.Popen(argv, stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, env=env,
+                                start_new_session=True)
+        buffers: dict[str, list[bytes]] = {"out": [], "err": []}
+        captured = [0]
+        truncated = [False]
+
+        def drain(stream, key):
+            while True:
+                chunk = stream.read(65536)
+                if not chunk:
+                    return
+                if captured[0] + len(chunk) > cap:
+                    keep = cap - captured[0]
+                    if keep > 0:
+                        buffers[key].append(chunk[:keep])
+                        captured[0] += keep
+                    truncated[0] = True
+                    try:
+                        os.killpg(proc.pid, signal.SIGKILL)
+                    except (ProcessLookupError, PermissionError):
+                        proc.kill()
+                    return
+                buffers[key].append(chunk)
+                captured[0] += len(chunk)
+
+        threads = [threading.Thread(target=drain, args=(proc.stdout, "out"),
+                                     daemon=True),
+                   threading.Thread(target=drain, args=(proc.stderr, "err"),
+                                     daemon=True)]
+        for thread in threads:
+            thread.start()
         try:
-            proc = subprocess.run(argv, capture_output=True, timeout=timeout,
-                                  env=env)
-            out = proc.stdout + proc.stderr
-            exit_code = proc.returncode
-        except subprocess.TimeoutExpired as exc:
-            out = (exc.stdout or b"") + (exc.stderr or b"")
+            exit_code = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                proc.kill()
+            exit_code = proc.wait()
             exit_code = -1
+        for thread in threads:
+            thread.join(timeout=5)
+        out = b"".join(buffers["out"]) + b"".join(buffers["err"])
         text = out.decode("utf-8", "replace")
+        text, redactions = redact_secrets(text)
         label = label or "cmd:" + " ".join(argv)[:120]
-        sealed = self.index_bytes(label, out, "command")
+        sealed = self.index_bytes(label, text.encode(), "command")
         result = {"argv": argv, "exit_code": exit_code,
                   "seconds": round(time.time() - started, 3),
                   "raw_bytes": len(out), "sha512": sealed["sha512"],
-                  "label": label}
+                  "label": label, "truncated": truncated[0],
+                  "redactions": redactions}
         if query:
             found = self.search([query], label=label)
             result["hits"] = found["hits"]
             returned = len(json.dumps(found["hits"]).encode())
-        elif len(out) <= OUTPUT_CAP:
+        elif len(text.encode()) <= OUTPUT_CAP:
             result["output"] = text
-            returned = len(out)
+            returned = len(text.encode())
         else:
             half = OUTPUT_CAP // 2
             result["output"] = (text[:half] + "\n…[sealed; search the label"
@@ -459,6 +627,11 @@ class Vault:
 
     # -- journal / resume ---------------------------------------------------
     def journal_add(self, kind: str, payload: str) -> dict:
+        with self._write_txn():
+            return self._journal_add_locked(kind, payload)
+
+    def _journal_add_locked(self, kind: str, payload: str) -> dict:
+        payload, _ = redact_secrets(payload)
         prev = self.db.execute(
             "SELECT hash FROM journal ORDER BY seq DESC LIMIT 1").fetchone()
         prev_hash = prev["hash"] if prev else "0" * 128
@@ -474,7 +647,6 @@ class Vault:
                 "INSERT INTO meta(key,value) VALUES('journal_head_sig',?)"
                 " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
                 (head_sig,))
-        self.db.commit()
         return {"seq": cur.lastrowid, "hash": digest}
 
     def resume(self, seq: int | None = None) -> dict:
@@ -554,7 +726,6 @@ class Vault:
         self.db.execute(
             "INSERT INTO events(ts,kind,raw_bytes,returned_bytes)"
             " VALUES(?,?,?,?)", (_now(), kind, raw, returned))
-        self.db.commit()
 
     def stats(self) -> dict:
         self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
@@ -633,7 +804,12 @@ _DUMP_CMD = re.compile(
     r"(^|[;&|]\s*)(curl|wget)\b"
     r"|(^|[;&|]\s*)(cat|tail|head)\s+[^|;&]*$"
     r"|\bgit\s+log\b(?![^|;&]*--oneline)"
-    r"|\bgh\s+(issue|pr)\s+list\b[^|;&]*--json", re.I)
+    r"|\bgh\s+(issue|pr)\s+list\b[^|;&]*--json"
+    r"|\bgrep\s+-[a-zA-Z]*[rR]\b"
+    r"|\b(docker|kubectl)\s+logs\b"
+    r"|\bjournalctl\b(?!.*--lines)"
+    r"|(^|[;&|]\s*)ls\s+-[a-zA-Z]*R\b"
+    r"|(^|[;&|]\s*)find\s+\S+\s+-type\s+f\b(?!.*-maxdepth)", re.I)
 HOOK_READ_CAP = 16384
 HOOK_POST_CAP = 4096
 
@@ -947,6 +1123,81 @@ def detected_hosts(home: str | Path | None = None) -> list[str]:
             found.append(host)
     return found
 
+def uninstall_host(host: str, home: Path | None = None,
+                   project: Path | None = None) -> dict:
+    """Remove CtxSeal from a host: MCP entry, hooks, instruction block.
+
+    Everything else in the user's config is preserved; backups are made
+    the same way install makes them.
+    """
+    if host not in HOSTS:
+        raise ValueError(f"unknown host {host!r}; see `ctxseal hosts`")
+    spec = HOSTS[host]
+    home = home or Path.home()
+    project = project or Path.cwd()
+    base = project if spec.get("project") else home
+    config = base / spec["path"]
+    removed = []
+    if config.exists():
+        if spec["kind"] == "toml":
+            text = config.read_text()
+            new = re.sub(r"\n?\[mcp_servers\.ctxseal\]\n(?:[^\[\n].*\n?)*",
+                         "\n", text)
+            if new != text:
+                config.with_suffix(".toml.ctxseal-bak").write_text(text)
+                config.write_text(new)
+                removed.append("mcp")
+        else:
+            data = json.loads(config.read_text() or "{}")
+            changed = False
+            for container in (data.get("mcpServers"), data.get("servers"),
+                              (data.get("mcp") or {}).get("servers"),
+                              data.get("mcp")):
+                if isinstance(container, dict) and "ctxseal" in container:
+                    del container["ctxseal"]
+                    changed = True
+            if changed:
+                config.with_suffix(
+                    config.suffix + ".ctxseal-bak").write_text(
+                        config.read_text())
+                config.write_text(json.dumps(data, indent=2) + "\n")
+                removed.append("mcp")
+    if spec.get("hooks"):
+        hook_base = project if spec.get("hooks_project") else home
+        hook_path = hook_base / spec["hooks"]
+        if hook_path.exists():
+            data = json.loads(hook_path.read_text() or "{}")
+            hooks = data.get("hooks", {})
+            changed = False
+            for event in list(hooks):
+                kept = [entry for entry in hooks[event]
+                        if "ctxseal" not in json.dumps(entry)]
+                if len(kept) != len(hooks[event]):
+                    changed = True
+                    if kept:
+                        hooks[event] = kept
+                    else:
+                        del hooks[event]
+            if changed:
+                hook_path.with_suffix(
+                    hook_path.suffix + ".ctxseal-bak").write_text(
+                        hook_path.read_text())
+                hook_path.write_text(json.dumps(data, indent=2) + "\n")
+                removed.append("hooks")
+    if spec.get("instructions"):
+        path = project / spec["instructions"]
+        if path.exists():
+            text = path.read_text()
+            new = re.sub(r"<!-- ctxseal:start -->.*?<!-- ctxseal:end -->\n?",
+                         "", text, flags=re.S)
+            if new != text:
+                path.with_suffix(
+                    path.suffix + ".ctxseal-bak").write_text(text)
+                path.write_text(new.rstrip() + "\n" if new.strip() else "")
+                removed.append("instructions")
+    return {"host": host, "config": str(config), "removed": removed}
+
+
 # -- MCP server (stdio, JSON-RPC) -------------------------------------------
 MCP_TOOLS = [
     {"name": "seal_index", "description":
@@ -1047,8 +1298,11 @@ def serve_mcp(vault: Vault) -> None:
             continue
         try:
             if method == "initialize":
+                requested = (msg.get("params") or {}).get("protocolVersion")
+                supported = ("2024-11-05", "2025-03-26", "2025-06-18")
                 result = {
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": requested if requested in supported
+                    else supported[-1],
                     "capabilities": {"tools": {}},
                     "serverInfo": {"name": "ctxseal", "version": VERSION},
                 }
@@ -1102,6 +1356,13 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("purge"); p.add_argument("label")
     p = sub.add_parser("stats"); p.add_argument("--bar", action="store_true")
     sub.add_parser("verify"); sub.add_parser("doctor")
+    p = sub.add_parser("uninstall")
+    p.add_argument("--host", choices=sorted(HOSTS))
+    p.add_argument("--all-detected", action="store_true")
+    p = sub.add_parser("prune"); p.add_argument("--days", type=float, required=True)
+    p = sub.add_parser("export"); p.add_argument("dest")
+    p = sub.add_parser("import"); p.add_argument("src")
+    p = sub.add_parser("upgrade"); p.add_argument("--check", action="store_true")
     sub.add_parser("mcp"); sub.add_parser("hook")
     p = sub.add_parser("batch")
     p.add_argument("--query", action="append", default=[])
@@ -1168,6 +1429,38 @@ def main(argv: list[str] | None = None) -> int:
                 return 0
         elif args.cmd == "verify":
             out = vault.verify()
+        elif args.cmd == "uninstall":
+            if args.all_detected:
+                hosts = [h for h, spec in HOSTS.items()
+                         if not spec.get("project")
+                         and (Path.home()
+                              / spec["path"].split("/")[0]).exists()]
+            elif args.host:
+                hosts = [args.host]
+            else:
+                parser.error("uninstall needs --host or --all-detected")
+            out = [uninstall_host(h) for h in hosts]
+            print(json.dumps(out, ensure_ascii=False, indent=1))
+            return 0
+        elif args.cmd == "prune":
+            out = vault.prune(args.days)
+        elif args.cmd == "export":
+            out = vault.export(args.dest)
+        elif args.cmd == "import":
+            out = Vault.import_backup(args.src, args.db)
+        elif args.cmd == "upgrade":
+            try:
+                data = Vault._fetch_pinned(
+                    "https://api.github.com/repos/kontenlaris-studio"
+                    "/ctxseal/releases/latest")
+                latest = json.loads(data)["tag_name"].lstrip("v")
+                out = {"current": VERSION, "latest": latest,
+                       "update_available": latest != VERSION,
+                       "how": "pip install -U git+https://github.com/"
+                              "kontenlaris-studio/ctxseal"}
+            except Exception as exc:  # offline is not an error
+                out = {"current": VERSION, "latest": None,
+                       "note": f"check failed: {exc}"}
         else:
             out = vault.doctor()
         print(json.dumps(out, ensure_ascii=False, indent=1))

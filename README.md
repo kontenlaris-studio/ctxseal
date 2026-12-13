@@ -7,7 +7,7 @@
 **Sealed context vault for coding agents — large tool output stays out of the
 context window, sealed locally under SHA-512.**
 
-![version](https://img.shields.io/badge/version-1.3.0-0A1931?style=for-the-badge&labelColor=FF7A00)
+![version](https://img.shields.io/badge/version-1.4.0-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![python](https://img.shields.io/badge/Python-3.10%2B-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![license](https://img.shields.io/badge/License-MIT-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![by](https://img.shields.io/badge/By-Kontenlaris%20Studio-0A1931?style=for-the-badge&labelColor=FF7A00)
@@ -43,6 +43,18 @@ Nothing leaves your machine except a URL fetch you explicitly ask for.
   private, loopback and link-local targets are refused, including across
   redirects, and the connection goes to the validated IP so DNS rebinding
   cannot swap it between check and connect.
+- **Concurrency-safe** — write transactions queue concurrent agents;
+  the journal chain cannot fork under parallel writers.
+- **Bounded capture** — command output streams into a 64 MiB cap; a
+  runaway process is killed and the capture sealed as truncated.
+- **Secret redaction** — obvious API keys, tokens, JWTs, bearer headers
+  and private keys are masked before text sealing (`CTXSEAL_REDACT=0`
+  disables; file sealing stays bit-for-bit).
+- **Reversible install** — `ctxseal uninstall --host codex` removes the
+  MCP entry, hooks and instruction block, preserving everything else.
+- **Retention & backup** — `ctxseal prune --days 30`,
+  `ctxseal export backup.db` (with SHA-512 sidecar) and
+  `ctxseal import backup.db` (refuses a tampered backup).
 - **Binary-safe sealing** — files seal bit-for-bit; the manifest SHA-512
   matches the original file, binary included.
 - **Locked-down storage** — database mode `600` in a `700` directory.
@@ -200,7 +212,7 @@ for output that is large and whose answer is small.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v   # 22 tests
+python3 -m unittest discover -s tests -v   # 28 tests
 ```
 
 Covering dedup, tamper detection (chunk and journal), env scrubbing, output
