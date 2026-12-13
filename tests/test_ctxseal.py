@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-from ctxseal import Vault, sha512_hex  # noqa: E402
+from ctxseal import Vault, handle_hook, install_hooks, sha512_hex, stats_bar  # noqa: E402
 
 LOG = "\n".join(
     f"2026-12-13 INFO worker-{i % 7} processed job {i} in {i % 90}ms"
@@ -128,8 +128,67 @@ class CtxSealTest(unittest.TestCase):
             input=msgs, capture_output=True, text=True, timeout=30)
         replies = [json.loads(l) for l in proc.stdout.splitlines()]
         self.assertEqual(len(replies), 4)
-        self.assertEqual(len(replies[1]["result"]["tools"]), 9)
+        self.assertEqual(len(replies[1]["result"]["tools"]), 10)
         self.assertIn("ZX-9917", replies[3]["result"]["content"][0]["text"])
+
+    def test_hook_pretooluse_denies_large_read_and_dump(self):
+        big = Path(self.tmp.name) / "big.log"
+        big.write_text("x" * 50000)
+        deny = handle_hook(self.vault, {
+            "hook_event_name": "PreToolUse", "tool_name": "Read",
+            "tool_input": {"file_path": str(big)}})
+        self.assertEqual(
+            deny["hookSpecificOutput"]["permissionDecision"], "deny")
+        ranged = handle_hook(self.vault, {
+            "hook_event_name": "PreToolUse", "tool_name": "Read",
+            "tool_input": {"file_path": str(big), "offset": 1, "limit": 5}})
+        self.assertIsNone(ranged)
+        dump = handle_hook(self.vault, {
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "curl https://example.com/big.json"}})
+        self.assertEqual(
+            dump["hookSpecificOutput"]["permissionDecision"], "deny")
+        ok = handle_hook(self.vault, {
+            "hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "git status --short"}})
+        self.assertIsNone(ok)
+
+    def test_hook_posttooluse_seals_and_session_restores(self):
+        reply = handle_hook(self.vault, {
+            "hook_event_name": "PostToolUse", "tool_name": "Bash",
+            "tool_response": LOG})
+        self.assertIn("sealed", reply["hookSpecificOutput"]
+                      ["additionalContext"])
+        self.assertTrue(self.vault.search(["ZX-9917"])["hits"])
+        self.vault.journal_add("decision", "use ctxseal hooks")
+        start = handle_hook(self.vault, {"hook_event_name": "SessionStart"})
+        self.assertIn("use ctxseal hooks",
+                      start["hookSpecificOutput"]["additionalContext"])
+        handle_hook(self.vault, {"hook_event_name": "PreCompact"})
+        self.assertTrue(self.vault.verify()["ok"])
+
+    def test_install_hooks_idempotent_and_preserving(self):
+        settings = Path(self.tmp.name) / "settings.json"
+        settings.write_text(json.dumps({"theme": "dark", "hooks": {
+            "Stop": [{"hooks": [{"type": "command", "command": "echo hi"}]}]}}))
+        first = install_hooks(str(settings), "python3 ctxseal.py hook")
+        second = install_hooks(str(settings), "python3 ctxseal.py hook")
+        data = json.loads(settings.read_text())
+        self.assertEqual(len(first["added"]), 4)
+        self.assertTrue(second["already_present"])
+        self.assertEqual(data["theme"], "dark")
+        self.assertIn("Stop", data["hooks"])
+        self.assertIn("PreToolUse", data["hooks"])
+
+    def test_batch_and_stats_bar(self):
+        out = self.vault.batch(
+            [[sys.executable, "-c", "print('alpha NEEDLE-1')"],
+             [sys.executable, "-c", "print('beta ' * 5000)"]],
+            ["NEEDLE-1"])
+        self.assertEqual([r["exit_code"] for r in out["runs"]], [0, 0])
+        self.assertTrue(any("NEEDLE-1" in h["snippet"]
+                            for h in out["hits"]))
+        self.assertIn("kept out", stats_bar(self.vault.stats()))
 
 
 if __name__ == "__main__":

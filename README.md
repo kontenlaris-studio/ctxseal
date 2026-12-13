@@ -7,7 +7,7 @@
 **Sealed context vault for coding agents — large tool output stays out of the
 context window, sealed locally under SHA-512.**
 
-![version](https://img.shields.io/badge/version-1.0.0-0A1931?style=for-the-badge&labelColor=FF7A00)
+![version](https://img.shields.io/badge/version-1.1.0-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![python](https://img.shields.io/badge/Python-3.10%2B-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![license](https://img.shields.io/badge/License-MIT-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![by](https://img.shields.io/badge/By-Kontenlaris%20Studio-0A1931?style=for-the-badge&labelColor=FF7A00)
@@ -93,8 +93,41 @@ CtxSeal speaks MCP over stdio, so any MCP-capable agent can use it:
 }
 ```
 
-Tools: `seal_index`, `seal_search`, `seal_run`, `seal_fetch`,
+Tools: `seal_index`, `seal_search`, `seal_run`, `seal_batch`, `seal_fetch`,
 `seal_journal`, `seal_resume`, `seal_stats`, `seal_verify`, `seal_purge`.
+
+## Automatic host hooks
+
+Prevention beats cleanup: with hooks installed, large output never reaches
+the context in the first place.
+
+```sh
+# Claude Code (merges into ~/.claude/settings.json, idempotent, with backup)
+python3 ctxseal.py install-hooks
+
+# Muse Code project hooks
+python3 ctxseal.py install-hooks --settings .muse/hooks.json
+```
+
+What the hooks do, fail-open (a hook error never breaks the host):
+
+- **PreToolUse** — a full-file `Read` over 16 KiB, a `WebFetch`, or a shell
+  dump (`curl`, `cat`, bare `git log`, …) is denied with the exact `seal_*`
+  call to use instead. Ranged reads pass through untouched.
+- **PostToolUse** — output over 4 KiB that a host already delivered is
+  sealed for later `seal_search`, leaving a small pointer.
+- **SessionStart / PreCompact** — the ≤2 KiB state block is restored into
+  context; compaction itself is journaled into the hash chain.
+- **UserPromptSubmit** — journaled only if you opt in with
+  `CTXSEAL_JOURNAL_PROMPTS=1`.
+
+Ready-made configs live in `hooks/`. Batch work and visual stats:
+
+```sh
+echo '[["git","log","--stat"],["make","test"]]' | \
+  python3 ctxseal.py batch --query "error"
+python3 ctxseal.py stats --bar
+```
 
 ## How it works
 
@@ -123,12 +156,12 @@ for output that is large and whose answer is small.
 ## Tests
 
 ```sh
-python3 -m unittest discover -s tests -v   # 11 tests
+python3 -m unittest discover -s tests -v   # 15 tests
 ```
 
 Covering dedup, tamper detection (chunk and journal), env scrubbing, output
-caps, SSRF refusal, state-block cap, purge, permissions, and an MCP smoke
-test.
+caps, SSRF refusal, state-block cap, purge, permissions, host hooks, batch,
+and an MCP smoke test.
 
 ## License
 

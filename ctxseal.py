@@ -43,7 +43,7 @@ import urllib.request
 import zlib
 from pathlib import Path
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 CHUNK_BYTES = 4096
 SNIPPET_BYTES = 800
 STATE_BUDGET = 2048
@@ -530,6 +530,16 @@ class Vault:
             "db_bytes": self.path.stat().st_size if self.path.exists() else 0,
         }
 
+    def batch(self, commands: list[list[str]], queries: list[str],
+              timeout: int = 120) -> dict:
+        """Run many argv commands, seal every output, search across all."""
+        runs = [self.run(list(argv), timeout=timeout) for argv in commands]
+        found = self.search(queries) if queries else {"hits": []}
+        return {"runs": [{"argv": r["argv"], "exit_code": r["exit_code"],
+                          "raw_bytes": r["raw_bytes"], "label": r["label"]}
+                         for r in runs],
+                "hits": found["hits"]}
+
     def doctor(self) -> dict:
         checks = []
         try:
@@ -555,6 +565,162 @@ class Vault:
         return {"version": VERSION, "db": str(self.path), "checks": checks,
                 "ok": all(c["ok"] for c in checks)}
 
+
+
+# -- batch + stats bar --------------------------------------------------------
+def stats_bar(stats: dict, width: int = 40) -> str:
+    raw, returned = stats["raw_bytes"], stats["returned_bytes"]
+    kept = stats["kept_out_bytes"]
+    filled = int(width * returned / raw) if raw else 0
+    bar = "█" * filled + "░" * (width - filled)
+    return (f"ctxseal stats · {stats['calls']} calls · "
+            f"{stats['kept_out_pct']}% kept out\n"
+            f"  {raw} B raw -> {returned} B returned ({kept} B sealed away)\n"
+            f"  |{bar}| returned vs raw")
+
+
+# -- host hooks (Claude Code / Muse Code payload shape) -----------------------
+_DUMP_CMD = re.compile(
+    r"(^|[;&|]\s*)(curl|wget)\b"
+    r"|(^|[;&|]\s*)(cat|tail|head)\s+[^|;&]*$"
+    r"|\bgit\s+log\b(?![^|;&]*--oneline)"
+    r"|\bgh\s+(issue|pr)\s+list\b[^|;&]*--json", re.I)
+HOOK_READ_CAP = 16384
+HOOK_POST_CAP = 4096
+
+
+def _deny(reason: str) -> dict:
+    return {"hookSpecificOutput": {
+        "hookEventName": "PreToolUse", "permissionDecision": "deny",
+        "permissionDecisionReason": reason}}
+
+
+def _context(event: str, text: str) -> dict:
+    return {"hookSpecificOutput": {
+        "hookEventName": event, "additionalContext": text}}
+
+
+def handle_hook(vault: Vault, payload: dict) -> dict | None:
+    """One hook event -> reply dict, or None for 'no decision'.
+
+    Prevention happens at PreToolUse (large reads/fetches/dumps are denied
+    with the exact seal_* call to use instead). PostToolUse cannot remove
+    output the host already delivered, so it seals it for later search and
+    leaves a small pointer. SessionStart/PreCompact restore the state block.
+    """
+    event = payload.get("hook_event_name", "")
+    tool = payload.get("tool_name", "")
+    tool_input = payload.get("tool_input") or {}
+    if event == "PreToolUse":
+        if tool == "WebFetch" and tool_input.get("url"):
+            return _deny(
+                "CtxSeal: use seal_fetch(url="
+                f"{tool_input['url']!r}) then seal_search, so the page "
+                "stays out of context.")
+        if tool == "Read":
+            path = tool_input.get("file_path", "")
+            ranged = tool_input.get("offset") or tool_input.get("limit")
+            try:
+                size = Path(path).stat().st_size if path else 0
+            except OSError:
+                size = 0
+            if size > HOOK_READ_CAP and not ranged:
+                return _deny(
+                    f"CtxSeal: {path} is {size} B. Use seal_index(path="
+                    f"{path!r}) then seal_search(queries=[...]), or Read "
+                    "with offset/limit for a ranged read.")
+        if tool == "Bash":
+            command = tool_input.get("command", "")
+            if _DUMP_CMD.search(command):
+                return _deny(
+                    "CtxSeal: this command dumps large output into context. "
+                    "Use seal_run(argv=[...], query=...) or seal_fetch for "
+                    f"URLs instead. Command was: {command[:200]}")
+        return None
+    if event == "PostToolUse":
+        response = payload.get("tool_response")
+        text = response if isinstance(response, str) else json.dumps(
+            response, ensure_ascii=False, default=str) if response else ""
+        if len(text.encode()) > HOOK_POST_CAP:
+            label = f"hook:{tool}:{int(_now())}"
+            sealed = vault.index_text(label, text, "hook")
+            return _context(
+                event,
+                f"CtxSeal sealed this {sealed['raw_bytes']} B tool output "
+                f"as {label!r} (sha512 {sealed['sha512'][:16]}…). "
+                "Use seal_search to read parts of it back.")
+        return None
+    if event in ("SessionStart", "PreCompact"):
+        if event == "PreCompact":
+            vault.journal_add("compact", "host compaction; state sealed")
+        state = vault.resume()
+        if state["state"]:
+            return _context(
+                event,
+                "CtxSeal state block (seal_resume/seal_search for detail):\n"
+                + state["state"])
+        return None
+    if event == "UserPromptSubmit" and \
+            os.environ.get("CTXSEAL_JOURNAL_PROMPTS") == "1":
+        prompt = payload.get("prompt", "")
+        if prompt:
+            vault.journal_add("prompt", _clip(prompt, 500))
+    return None
+
+
+def run_hook(vault: Vault) -> int:
+    """Fail-open: a hook error must never break the host agent."""
+    try:
+        payload = json.loads(sys.stdin.read() or "{}")
+        reply = handle_hook(vault, payload)
+        if reply is not None:
+            print(json.dumps(reply, ensure_ascii=False))
+    except Exception as exc:
+        try:
+            log = Path.home() / ".ctxseal" / "hook-errors.log"
+            log.parent.mkdir(parents=True, exist_ok=True)
+            with log.open("a") as fh:
+                fh.write(f"{_now():.0f} {exc!r}\n")
+        except OSError:
+            pass
+    return 0
+
+
+def hook_config(command: str) -> dict:
+    entry = lambda matcher=None: (  # noqa: E731
+        [{"matcher": matcher, "hooks": [
+            {"type": "command", "command": command}]}] if matcher else
+        [{"hooks": [{"type": "command", "command": command}]}])
+    return {"hooks": {
+        "PreToolUse": entry("Read|Bash|WebFetch"),
+        "PostToolUse": entry(),
+        "SessionStart": entry(),
+        "PreCompact": entry(),
+    }}
+
+
+def install_hooks(settings_path: str, command: str) -> dict:
+    """Merge CtxSeal hooks into a host settings JSON, idempotently."""
+    path = Path(settings_path).expanduser()
+    existing = {}
+    if path.exists():
+        existing = json.loads(path.read_text() or "{}")
+        backup = path.with_suffix(path.suffix + ".ctxseal-bak")
+        backup.write_text(path.read_text())
+    hooks = existing.setdefault("hooks", {})
+    added = []
+    for event, groups in hook_config(command)["hooks"].items():
+        current = hooks.setdefault(event, [])
+        present = any(
+            h.get("command") == command
+            for group in current for h in group.get("hooks", []))
+        if not present:
+            current.extend(groups)
+            added.append(event)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(existing, indent=2) + "\n")
+    return {"settings": str(path), "added": added,
+            "already_present": not added}
 
 # -- MCP server (stdio, JSON-RPC) -------------------------------------------
 MCP_TOOLS = [
@@ -595,6 +761,15 @@ MCP_TOOLS = [
     {"name": "seal_verify", "description":
      "Recompute every SHA-512 digest and the journal chain.",
      "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "seal_batch", "description":
+     "Run many argv commands, seal all output, search across it in one call.",
+     "inputSchema": {"type": "object", "required": ["commands"],
+                     "properties": {
+                         "commands": {"type": "array", "items": {
+                             "type": "array", "items": {"type": "string"}}},
+                         "queries": {"type": "array",
+                                     "items": {"type": "string"}},
+                         "timeout": {"type": "integer"}}}},
     {"name": "seal_purge", "description": "Delete one sealed source.",
      "inputSchema": {"type": "object", "required": ["label"], "properties": {
          "label": {"type": "string"}}}},
@@ -619,9 +794,15 @@ def _mcp_call(vault: Vault, name: str, args: dict) -> dict:
     if name == "seal_resume":
         return vault.resume(args.get("seq"))
     if name == "seal_stats":
-        return vault.stats()
+        out = vault.stats()
+        out["bar"] = stats_bar(out)
+        return out
     if name == "seal_verify":
         return vault.verify()
+    if name == "seal_batch":
+        return vault.batch([list(c) for c in args["commands"]],
+                           args.get("queries") or [],
+                           int(args.get("timeout", 120)))
     if name == "seal_purge":
         return vault.purge(args["label"])
     raise ValueError(f"unknown tool {name}")
@@ -694,13 +875,31 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--kind", default="note")
     p = sub.add_parser("resume"); p.add_argument("seq", nargs="?", type=int)
     p = sub.add_parser("purge"); p.add_argument("label")
-    sub.add_parser("stats"); sub.add_parser("verify"); sub.add_parser("doctor")
-    sub.add_parser("mcp")
+    p = sub.add_parser("stats"); p.add_argument("--bar", action="store_true")
+    sub.add_parser("verify"); sub.add_parser("doctor")
+    sub.add_parser("mcp"); sub.add_parser("hook")
+    p = sub.add_parser("batch")
+    p.add_argument("--query", action="append", default=[])
+    p.add_argument("--timeout", type=int, default=120)
+    p = sub.add_parser("install-hooks")
+    p.add_argument("--settings", default="~/.claude/settings.json")
     args = parser.parse_args(argv)
     vault = Vault(args.db)
     try:
         if args.cmd == "mcp":
             serve_mcp(vault)
+            return 0
+        if args.cmd == "hook":
+            return run_hook(vault)
+        if args.cmd == "install-hooks":
+            command = f"{sys.executable} {Path(__file__).resolve()} hook"
+            out = install_hooks(args.settings, command)
+            print(json.dumps(out, ensure_ascii=False, indent=1))
+            return 0
+        if args.cmd == "batch":
+            commands = json.loads(sys.stdin.read() or "[]")
+            out = vault.batch(commands, args.query, args.timeout)
+            print(json.dumps(out, ensure_ascii=False, indent=1))
             return 0
         if args.cmd == "index":
             out = vault.index_file(args.path, args.label)
@@ -721,6 +920,9 @@ def main(argv: list[str] | None = None) -> int:
             out = vault.purge(args.label)
         elif args.cmd == "stats":
             out = vault.stats()
+            if args.bar:
+                print(stats_bar(out))
+                return 0
         elif args.cmd == "verify":
             out = vault.verify()
         else:
