@@ -8,6 +8,7 @@
 context window, sealed locally under SHA-512.**
 
 ![version](https://img.shields.io/badge/version-1.5.0-0A1931?style=for-the-badge&labelColor=FF7A00)
+[![CI](https://github.com/kontenlaris-studio/ctxseal/actions/workflows/ci.yml/badge.svg)](https://github.com/kontenlaris-studio/ctxseal/actions/workflows/ci.yml)
 ![python](https://img.shields.io/badge/Python-3.10%2B-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![license](https://img.shields.io/badge/License-MIT-0A1931?style=for-the-badge&labelColor=FF7A00)
 ![by](https://img.shields.io/badge/By-Kontenlaris%20Studio-0A1931?style=for-the-badge&labelColor=FF7A00)
