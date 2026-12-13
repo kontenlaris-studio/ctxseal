@@ -1,0 +1,735 @@
+#!/usr/bin/env python3
+"""CtxSeal — sealed context vault for coding agents.
+
+Keeps large tool output out of an agent's context window: the full output is
+chunked, deduplicated and compressed into a local SQLite database, indexed
+with FTS5 (Porter + trigram, BM25 + Reciprocal Rank Fusion), and only the
+small relevant snippets come back.
+
+Security basis is SHA-512:
+  * every chunk is content-addressed by its SHA-512 digest (dedup + tamper
+    evidence),
+  * every source carries a SHA-512 manifest digest, optionally signed with
+    HMAC-SHA512 when CTXSEAL_KEY is set,
+  * the session journal is a SHA-512 hash chain, so edits to history are
+    detectable,
+  * `verify` recomputes every digest and the whole chain.
+
+SHA-512 is a hash, not encryption: it proves integrity and (with HMAC)
+authenticity, it does not hide content. The database file is therefore
+locked to mode 600 inside a 700 directory, and nothing leaves the machine:
+zero telemetry, zero network calls except an explicit `fetch` you ask for.
+
+Standard library only. No dependencies, no install step beyond Python 3.10+.
+MIT licensed. Original implementation; not affiliated with context-mode.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import ipaddress
+import json
+import os
+import re
+import socket
+import sqlite3
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+import zlib
+from pathlib import Path
+
+VERSION = "1.0.0"
+CHUNK_BYTES = 4096
+SNIPPET_BYTES = 800
+STATE_BUDGET = 2048
+OUTPUT_CAP = 4096
+MAX_FETCH_BYTES = 10 * 1024 * 1024
+RRF_K = 60
+ENV_ALLOWLIST = ("PATH", "HOME", "LANG", "LC_ALL", "TZ", "TERM", "USER", "SHELL")
+_HEADING = re.compile(r"^#{1,6}\s+.*$", re.M)
+_WORD = re.compile(r"[A-Za-z0-9_./:-]{2,}")
+
+
+def sha512_hex(data: bytes) -> str:
+    return hashlib.sha512(data).hexdigest()
+
+
+def _now() -> float:
+    return time.time()
+
+
+def _clip(text: str, cap: int) -> str:
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= cap:
+        return text
+    return raw[:cap].decode("utf-8", "ignore")
+
+
+class Vault:
+    """One SQLite file per project: chunks, FTS5 indexes, journal, stats."""
+
+    def __init__(self, db_path: str | Path, lean: bool | None = None):
+        # Lean mode skips the trigram index: far smaller DB, word search only.
+        self.lean = (os.environ.get('CTXSEAL_LEAN') == '1') if lean is None else lean
+        self.path = Path(db_path).expanduser()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            os.chmod(self.path.parent, 0o700)
+        except OSError:
+            pass
+        self.db = sqlite3.connect(str(self.path))
+        self.db.row_factory = sqlite3.Row
+        self.db.execute("PRAGMA journal_mode=WAL")
+        self.db.execute("PRAGMA foreign_keys=ON")
+        self.db.execute("PRAGMA busy_timeout=5000")
+        self._schema()
+        try:
+            os.chmod(self.path, 0o600)
+        except OSError:
+            pass
+        self._key = os.environ.get("CTXSEAL_KEY", "").encode() or None
+
+    # -- schema -----------------------------------------------------------
+    def _schema(self) -> None:
+        self.db.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT);
+            CREATE TABLE IF NOT EXISTS sources(
+                id INTEGER PRIMARY KEY, label TEXT UNIQUE NOT NULL, kind TEXT,
+                raw_bytes INTEGER NOT NULL, sha512 TEXT NOT NULL,
+                signature TEXT, created_at REAL NOT NULL);
+            CREATE TABLE IF NOT EXISTS chunks(
+                hash TEXT PRIMARY KEY, body BLOB NOT NULL,
+                raw_bytes INTEGER NOT NULL);
+            CREATE TABLE IF NOT EXISTS source_chunks(
+                id INTEGER PRIMARY KEY,
+                source_id INTEGER NOT NULL REFERENCES sources(id),
+                seq INTEGER NOT NULL, chunk_hash TEXT NOT NULL,
+                heading TEXT NOT NULL DEFAULT '',
+                UNIQUE(source_id, seq));
+            CREATE TABLE IF NOT EXISTS journal(
+                seq INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL,
+                payload TEXT NOT NULL, prev_hash TEXT NOT NULL,
+                hash TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS events(
+                id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL,
+                raw_bytes INTEGER NOT NULL, returned_bytes INTEGER NOT NULL);
+            CREATE VIRTUAL TABLE IF NOT EXISTS fts_porter USING fts5(
+                body, heading, content='', tokenize='porter unicode61');
+            CREATE VIRTUAL TABLE IF NOT EXISTS fts_trigram USING fts5(
+                body, heading, content='', tokenize='trigram');
+            """
+        )
+        self.db.commit()
+
+    def close(self) -> None:
+        try:
+            self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        except sqlite3.Error:
+            pass
+        self.db.close()
+
+    # -- signing ----------------------------------------------------------
+    def _sign(self, message: bytes) -> str | None:
+        if not self._key:
+            return None
+        return hmac.new(self._key, message, hashlib.sha512).hexdigest()
+
+    # -- chunking ---------------------------------------------------------
+    @staticmethod
+    def chunk_text(text: str) -> list[tuple[str, str]]:
+        """Lossless partition into <=CHUNK_BYTES pieces with heading context.
+
+        Joining the pieces reproduces the input exactly, which is what makes
+        the source SHA-512 manifest verifiable from the stored chunks.
+        """
+        pieces: list[tuple[str, str]] = []
+        buf, heading = "", ""
+        for line in text.splitlines(keepends=True):
+            if _HEADING.match(line):
+                heading = line.strip()[:200]
+            while len(line.encode()) > CHUNK_BYTES:
+                head, line = line[:CHUNK_BYTES // 2], line[CHUNK_BYTES // 2:]
+                if buf:
+                    pieces.append((buf, heading))
+                    buf = ""
+                pieces.append((head, heading))
+            if len((buf + line).encode()) > CHUNK_BYTES and buf:
+                pieces.append((buf, heading))
+                buf = ""
+            buf += line
+        if buf or not pieces:
+            pieces.append((buf, heading))
+        return pieces
+
+    # -- index ------------------------------------------------------------
+    def index_text(self, label: str, text: str, kind: str = "text") -> dict:
+        raw = text.encode("utf-8", "replace")
+        digest = sha512_hex(raw)
+        signature = self._sign(f"{label}\0{digest}".encode())
+        existing = self.db.execute(
+            "SELECT id, sha512 FROM sources WHERE label=?", (label,)
+        ).fetchone()
+        if existing and existing["sha512"] == digest:
+            return {"label": label, "unchanged": True, "raw_bytes": len(raw),
+                    "sha512": digest}
+        if existing:
+            self._delete_source(existing["id"])
+        cur = self.db.execute(
+            "INSERT INTO sources(label,kind,raw_bytes,sha512,signature,created_at)"
+            " VALUES(?,?,?,?,?,?)",
+            (label, kind, len(raw), digest, signature, _now()),
+        )
+        source_id = cur.lastrowid
+        pieces = self.chunk_text(text)
+        new_chunks = 0
+        for seq, (piece, heading) in enumerate(pieces):
+            piece_raw = piece.encode("utf-8", "replace")
+            chunk_hash = sha512_hex(piece_raw)
+            cur = self.db.execute(
+                "INSERT OR IGNORE INTO chunks(hash,body,raw_bytes) VALUES(?,?,?)",
+                (chunk_hash, zlib.compress(piece_raw, 9), len(piece_raw)),
+            )
+            new_chunks += cur.rowcount
+            cur = self.db.execute(
+                "INSERT INTO source_chunks(source_id,seq,chunk_hash,heading)"
+                " VALUES(?,?,?,?)",
+                (source_id, seq, chunk_hash, heading),
+            )
+            rowid = cur.lastrowid
+            self.db.execute(
+                "INSERT INTO fts_porter(rowid,body,heading) VALUES(?,?,?)",
+                (rowid, piece, heading),
+            )
+            if not self.lean:
+                self.db.execute(
+                    "INSERT INTO fts_trigram(rowid,body,heading) VALUES(?,?,?)",
+                    (rowid, piece, heading),
+                )
+        self.db.commit()
+        reply = (f"sealed {label}: {len(raw)} B in {len(pieces)} chunk(s), "
+                 f"{new_chunks} new, sha512 {digest[:16]}…")
+        self._event("index", len(raw), len(reply.encode()))
+        return {"label": label, "raw_bytes": len(raw), "chunks": len(pieces),
+                "new_chunks": new_chunks, "sha512": digest,
+                "signed": signature is not None, "reply": reply}
+
+    def index_file(self, path: str, label: str | None = None) -> dict:
+        data = Path(path).expanduser().read_bytes()
+        return self.index_text(label or path,
+                               data.decode("utf-8", "replace"), "file")
+
+    def _delete_source(self, source_id: int) -> None:
+        rows = self.db.execute(
+            "SELECT sc.id, sc.heading, c.body FROM source_chunks sc"
+            " JOIN chunks c ON c.hash=sc.chunk_hash WHERE sc.source_id=?",
+            (source_id,),
+        ).fetchall()
+        for row in rows:
+            body = zlib.decompress(row["body"]).decode("utf-8", "replace")
+            for table in ("fts_porter", "fts_trigram"):
+                try:
+                    self.db.execute(
+                        f"INSERT INTO {table}({table},rowid,body,heading)"
+                        " VALUES('delete',?,?,?)",
+                        (row["id"], body, row["heading"]),
+                    )
+                except sqlite3.Error:
+                    pass  # row was never indexed there (lean mode)
+        self.db.execute("DELETE FROM source_chunks WHERE source_id=?", (source_id,))
+        self.db.execute("DELETE FROM sources WHERE id=?", (source_id,))
+        self.db.execute(
+            "DELETE FROM chunks WHERE hash NOT IN"
+            " (SELECT chunk_hash FROM source_chunks)"
+        )
+        self.db.commit()
+
+    def purge(self, label: str) -> dict:
+        row = self.db.execute(
+            "SELECT id FROM sources WHERE label=?", (label,)).fetchone()
+        if not row:
+            return {"label": label, "purged": False}
+        self._delete_source(row["id"])
+        self.db.execute("VACUUM")
+        return {"label": label, "purged": True}
+
+    # -- search -----------------------------------------------------------
+    @staticmethod
+    def _match_expr(query: str, trigram: bool, joiner: str = "AND") -> str | None:
+        terms = [t for t in _WORD.findall(query) if not trigram or len(t) >= 3]
+        if not terms:
+            return None
+        return f" {joiner} ".join(
+            '"' + t.replace('"', '""') + '"' for t in terms[:16])
+
+    @staticmethod
+    def _snippet(body: str, query: str) -> str:
+        terms = sorted((t.lower() for t in _WORD.findall(query)),
+                       key=len, reverse=True)
+        low = body.lower()
+        pos = min((p for p in (low.find(t) for t in terms) if p >= 0),
+                  default=0)
+        start = max(0, pos - SNIPPET_BYTES // 3)
+        text = body[start:start + SNIPPET_BYTES].strip()
+        return ("…" if start else "") + text
+
+    def search(self, queries: list[str], limit: int = 8,
+               label: str | None = None) -> dict:
+        hits: list[dict] = []
+        raw_total = 0
+        covered: set[str] = set()
+        for query in queries:
+            scores: dict[int, float] = {}
+            for joiner in ("AND", "OR"):
+                tables = (("fts_porter", False),) if self.lean else \
+                    (("fts_porter", False), ("fts_trigram", True))
+                for table, trigram in tables:
+                    expr = self._match_expr(query, trigram, joiner)
+                    if not expr:
+                        continue
+                    sql = (f"SELECT rowid, bm25({table}) AS rank FROM {table}"
+                           f" WHERE {table} MATCH ? ORDER BY rank LIMIT 50")
+                    try:
+                        rows = self.db.execute(sql, (expr,)).fetchall()
+                    except sqlite3.OperationalError:
+                        continue
+                    for rank_pos, row in enumerate(rows):
+                        scores[row["rowid"]] = scores.get(row["rowid"], 0.0) + \
+                            1.0 / (RRF_K + rank_pos + 1)
+                if scores:
+                    break
+            ranked = sorted(scores.items(), key=lambda kv: -kv[1])
+            for rowid, score in ranked:
+                if len([h for h in hits if h["query"] == query]) >= limit:
+                    break
+                row = self.db.execute(
+                    "SELECT s.label, s.raw_bytes, sc.seq, sc.heading, c.body"
+                    " FROM source_chunks sc JOIN sources s ON s.id=sc.source_id"
+                    " JOIN chunks c ON c.hash=sc.chunk_hash WHERE sc.id=?",
+                    (rowid,),
+                ).fetchone()
+                if not row or (label and row["label"] != label):
+                    continue
+                body = zlib.decompress(row["body"]).decode("utf-8", "replace")
+                if row["label"] not in covered:
+                    covered.add(row["label"])
+                    raw_total += row["raw_bytes"]
+                hits.append({
+                    "query": query, "label": row["label"], "seq": row["seq"],
+                    "heading": row["heading"], "score": round(score, 5),
+                    "snippet": self._snippet(body, query),
+                })
+        returned = len(json.dumps(hits, ensure_ascii=False).encode())
+        self._event("search", raw_total, returned)
+        return {"hits": hits, "raw_bytes_covered": raw_total,
+                "returned_bytes": returned}
+
+    # -- run (Code Mode, hardened) ----------------------------------------
+    def run(self, argv: list[str], query: str | None = None,
+            timeout: int = 120, extra_env: dict | None = None,
+            label: str | None = None) -> dict:
+        """Run argv without a shell, scrubbed environment, capped reply.
+
+        Full output is sealed into the vault; the caller gets the exit code,
+        the SHA-512 of the output, and either search hits (with `query`) or
+        a head/tail excerpt within OUTPUT_CAP.
+        """
+        if not argv:
+            raise ValueError("empty command")
+        timeout = max(1, min(int(timeout), 600))
+        env = {k: os.environ[k] for k in ENV_ALLOWLIST if k in os.environ}
+        env.update(extra_env or {})
+        started = time.time()
+        try:
+            proc = subprocess.run(argv, capture_output=True, timeout=timeout,
+                                  env=env)
+            out = proc.stdout + proc.stderr
+            exit_code = proc.returncode
+        except subprocess.TimeoutExpired as exc:
+            out = (exc.stdout or b"") + (exc.stderr or b"")
+            exit_code = -1
+        text = out.decode("utf-8", "replace")
+        label = label or "cmd:" + " ".join(argv)[:120]
+        sealed = self.index_text(label, text, "command")
+        result = {"argv": argv, "exit_code": exit_code,
+                  "seconds": round(time.time() - started, 3),
+                  "raw_bytes": len(out), "sha512": sealed["sha512"],
+                  "label": label}
+        if query:
+            found = self.search([query], label=label)
+            result["hits"] = found["hits"]
+            returned = len(json.dumps(found["hits"]).encode())
+        elif len(out) <= OUTPUT_CAP:
+            result["output"] = text
+            returned = len(out)
+        else:
+            half = OUTPUT_CAP // 2
+            result["output"] = (text[:half] + "\n…[sealed; search the label"
+                                " for the rest]…\n" + text[-half:])
+            returned = OUTPUT_CAP
+        self._event("run", len(out), returned)
+        return result
+
+    # -- fetch (explicit, SSRF-guarded) ------------------------------------
+    @staticmethod
+    def _check_public_host(host: str) -> None:
+        for info in socket.getaddrinfo(host, None):
+            ip = ipaddress.ip_address(info[4][0])
+            if (ip.is_private or ip.is_loopback or ip.is_link_local
+                    or ip.is_reserved or ip.is_multicast or ip.is_unspecified):
+                raise ValueError(f"refusing non-public address for {host}")
+
+    def fetch(self, url: str, label: str | None = None) -> dict:
+        parsed = urllib.parse.urlparse(url)
+        if parsed.scheme not in ("http", "https") or not parsed.hostname:
+            raise ValueError("only http(s) URLs with a host are allowed")
+        self._check_public_host(parsed.hostname)
+
+        class Guard(urllib.request.HTTPRedirectHandler):
+            def redirect_request(self, req, fp, code, msg, headers, newurl):
+                host = urllib.parse.urlparse(newurl).hostname
+                if host:
+                    Vault._check_public_host(host)
+                return super().redirect_request(req, fp, code, msg,
+                                                headers, newurl)
+
+        opener = urllib.request.build_opener(Guard)
+        req = urllib.request.Request(
+            url, headers={"User-Agent": f"CtxSeal/{VERSION}"})
+        with opener.open(req, timeout=30) as resp:
+            data = resp.read(MAX_FETCH_BYTES + 1)
+        if len(data) > MAX_FETCH_BYTES:
+            raise ValueError("response exceeds 10 MiB cap")
+        return self.index_text(label or url,
+                               data.decode("utf-8", "replace"), "url")
+
+    # -- journal / resume ---------------------------------------------------
+    def journal_add(self, kind: str, payload: str) -> dict:
+        prev = self.db.execute(
+            "SELECT hash FROM journal ORDER BY seq DESC LIMIT 1").fetchone()
+        prev_hash = prev["hash"] if prev else "0" * 128
+        ts = _now()
+        digest = sha512_hex(
+            f"{prev_hash}|{ts:.6f}|{kind}|{payload}".encode())
+        cur = self.db.execute(
+            "INSERT INTO journal(ts,kind,payload,prev_hash,hash)"
+            " VALUES(?,?,?,?,?)", (ts, kind, payload, prev_hash, digest))
+        head_sig = self._sign(digest.encode())
+        if head_sig:
+            self.db.execute(
+                "INSERT INTO meta(key,value) VALUES('journal_head_sig',?)"
+                " ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+                (head_sig,))
+        self.db.commit()
+        return {"seq": cur.lastrowid, "hash": digest}
+
+    def resume(self, seq: int | None = None) -> dict:
+        if seq is not None:
+            row = self.db.execute(
+                "SELECT * FROM journal WHERE seq=?", (seq,)).fetchone()
+            if not row:
+                return {"found": False}
+            return {"found": True, "seq": row["seq"], "kind": row["kind"],
+                    "payload": _clip(row["payload"], STATE_BUDGET)}
+        rows = self.db.execute(
+            "SELECT seq,kind,payload FROM journal ORDER BY seq DESC LIMIT 30"
+        ).fetchall()
+        lines, used = [], 0
+        for row in reversed(rows):
+            line = f"#{row['seq']} [{row['kind']}] {row['payload']}"
+            if used + len(line.encode()) > STATE_BUDGET:
+                line = f"#{row['seq']} [{row['kind']}] …(ctxseal resume {row['seq']})"
+                if used + len(line.encode()) > STATE_BUDGET:
+                    continue
+            lines.append(line)
+            used += len(line.encode()) + 1
+        sources = self.db.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(raw_bytes),0) b FROM sources"
+        ).fetchone()
+        return {"state": "\n".join(lines), "state_bytes": used,
+                "sources": sources["n"], "sealed_bytes": sources["b"]}
+
+    # -- verify / stats / doctor -------------------------------------------
+    def verify(self) -> dict:
+        problems: list[str] = []
+        chunks = self.db.execute("SELECT hash,body FROM chunks").fetchall()
+        for row in chunks:
+            try:
+                raw = zlib.decompress(row["body"])
+            except zlib.error:
+                problems.append(f"chunk {row['hash'][:16]}: corrupt body")
+                continue
+            if sha512_hex(raw) != row["hash"]:
+                problems.append(f"chunk {row['hash'][:16]}: SHA-512 mismatch")
+        sources = self.db.execute("SELECT * FROM sources").fetchall()
+        for src in sources:
+            parts = self.db.execute(
+                "SELECT c.body FROM source_chunks sc"
+                " JOIN chunks c ON c.hash=sc.chunk_hash"
+                " WHERE sc.source_id=? ORDER BY sc.seq", (src["id"],)).fetchall()
+            rebuilt = b"".join(zlib.decompress(p["body"]) for p in parts)
+            if sha512_hex(rebuilt) != src["sha512"]:
+                problems.append(f"source {src['label']}: manifest mismatch")
+            if src["signature"] and self._key:
+                expect = self._sign(
+                    f"{src['label']}\0{src['sha512']}".encode())
+                if not hmac.compare_digest(expect or "", src["signature"]):
+                    problems.append(f"source {src['label']}: HMAC mismatch")
+        prev_hash, journal_rows = "0" * 128, 0
+        for row in self.db.execute("SELECT * FROM journal ORDER BY seq"):
+            journal_rows += 1
+            expect = sha512_hex(
+                f"{prev_hash}|{row['ts']:.6f}|{row['kind']}|{row['payload']}"
+                .encode())
+            if row["prev_hash"] != prev_hash or row["hash"] != expect:
+                problems.append(f"journal #{row['seq']}: chain broken")
+                break
+            prev_hash = row["hash"]
+        if self._key and journal_rows:
+            stored = self.db.execute(
+                "SELECT value FROM meta WHERE key='journal_head_sig'"
+            ).fetchone()
+            if stored and not hmac.compare_digest(
+                    self._sign(prev_hash.encode()) or "", stored["value"]):
+                problems.append("journal head HMAC mismatch")
+        return {"ok": not problems, "chunks": len(chunks),
+                "sources": len(sources), "journal_entries": journal_rows,
+                "signed": self._key is not None, "problems": problems}
+
+    def _event(self, kind: str, raw: int, returned: int) -> None:
+        self.db.execute(
+            "INSERT INTO events(ts,kind,raw_bytes,returned_bytes)"
+            " VALUES(?,?,?,?)", (_now(), kind, raw, returned))
+        self.db.commit()
+
+    def stats(self) -> dict:
+        self.db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        row = self.db.execute(
+            "SELECT COUNT(*) calls, COALESCE(SUM(raw_bytes),0) raw,"
+            " COALESCE(SUM(returned_bytes),0) returned FROM events").fetchone()
+        src = self.db.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(raw_bytes),0) b FROM sources"
+        ).fetchone()
+        chunk = self.db.execute(
+            "SELECT COUNT(*) n, COALESCE(SUM(LENGTH(body)),0) stored,"
+            " COALESCE(SUM(raw_bytes),0) raw FROM chunks").fetchone()
+        kept = row["raw"] - row["returned"]
+        return {
+            "calls": row["calls"], "raw_bytes": row["raw"],
+            "returned_bytes": row["returned"], "kept_out_bytes": kept,
+            "kept_out_pct": round(100.0 * kept / row["raw"], 2)
+            if row["raw"] else 0.0,
+            "sources": src["n"], "sealed_bytes": src["b"],
+            "unique_chunks": chunk["n"], "stored_bytes": chunk["stored"],
+            "chunk_raw_bytes": chunk["raw"],
+            "db_bytes": self.path.stat().st_size if self.path.exists() else 0,
+        }
+
+    def doctor(self) -> dict:
+        checks = []
+        try:
+            self.db.execute(
+                "CREATE VIRTUAL TABLE temp._probe USING fts5(x,"
+                " tokenize='trigram')")
+            self.db.execute("DROP TABLE temp._probe")
+            checks.append({"check": "fts5 porter+trigram", "ok": True})
+        except sqlite3.Error as exc:
+            checks.append({"check": "fts5 porter+trigram", "ok": False,
+                           "detail": str(exc)})
+        mode = oct(self.path.stat().st_mode & 0o777) if self.path.exists() \
+            else "missing"
+        checks.append({"check": "db permissions 600", "ok": mode == "0o600",
+                       "detail": mode})
+        integrity = self.db.execute("PRAGMA integrity_check").fetchone()[0]
+        checks.append({"check": "sqlite integrity", "ok": integrity == "ok",
+                       "detail": integrity})
+        checks.append({"check": "sha512 verify", **{
+            "ok": self.verify()["ok"]}})
+        checks.append({"check": "hmac signing (CTXSEAL_KEY)",
+                       "ok": True, "detail": "on" if self._key else "off"})
+        return {"version": VERSION, "db": str(self.path), "checks": checks,
+                "ok": all(c["ok"] for c in checks)}
+
+
+# -- MCP server (stdio, JSON-RPC) -------------------------------------------
+MCP_TOOLS = [
+    {"name": "seal_index", "description":
+     "Seal text or a file into the vault; returns a short receipt only.",
+     "inputSchema": {"type": "object", "properties": {
+         "label": {"type": "string"}, "text": {"type": "string"},
+         "path": {"type": "string"}}}},
+    {"name": "seal_search", "description":
+     "Search sealed output; returns small ranked snippets.",
+     "inputSchema": {"type": "object", "required": ["queries"],
+                     "properties": {
+                         "queries": {"type": "array",
+                                     "items": {"type": "string"}},
+                         "limit": {"type": "integer"},
+                         "label": {"type": "string"}}}},
+    {"name": "seal_run", "description":
+     "Run a command (argv, no shell, scrubbed env); full output is sealed, "
+     "only a capped excerpt or search hits return.",
+     "inputSchema": {"type": "object", "required": ["argv"], "properties": {
+         "argv": {"type": "array", "items": {"type": "string"}},
+         "query": {"type": "string"}, "timeout": {"type": "integer"}}}},
+    {"name": "seal_fetch", "description":
+     "Fetch a public http(s) URL (SSRF-guarded) and seal it.",
+     "inputSchema": {"type": "object", "required": ["url"], "properties": {
+         "url": {"type": "string"}, "label": {"type": "string"}}}},
+    {"name": "seal_journal", "description":
+     "Append a decision/note to the SHA-512 hash-chained journal.",
+     "inputSchema": {"type": "object", "required": ["payload"],
+                     "properties": {"kind": {"type": "string"},
+                                    "payload": {"type": "string"}}}},
+    {"name": "seal_resume", "description":
+     "Return the <=2 KiB state block, or one journal entry by seq.",
+     "inputSchema": {"type": "object", "properties": {
+         "seq": {"type": "integer"}}}},
+    {"name": "seal_stats", "description": "Bytes kept out of context.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "seal_verify", "description":
+     "Recompute every SHA-512 digest and the journal chain.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "seal_purge", "description": "Delete one sealed source.",
+     "inputSchema": {"type": "object", "required": ["label"], "properties": {
+         "label": {"type": "string"}}}},
+]
+
+
+def _mcp_call(vault: Vault, name: str, args: dict) -> dict:
+    if name == "seal_index":
+        if args.get("path"):
+            return vault.index_file(args["path"], args.get("label"))
+        return vault.index_text(args["label"], args.get("text", ""))
+    if name == "seal_search":
+        return vault.search(args["queries"], int(args.get("limit", 8)),
+                            args.get("label"))
+    if name == "seal_run":
+        return vault.run(list(args["argv"]), args.get("query"),
+                         int(args.get("timeout", 120)))
+    if name == "seal_fetch":
+        return vault.fetch(args["url"], args.get("label"))
+    if name == "seal_journal":
+        return vault.journal_add(args.get("kind", "note"), args["payload"])
+    if name == "seal_resume":
+        return vault.resume(args.get("seq"))
+    if name == "seal_stats":
+        return vault.stats()
+    if name == "seal_verify":
+        return vault.verify()
+    if name == "seal_purge":
+        return vault.purge(args["label"])
+    raise ValueError(f"unknown tool {name}")
+
+
+def serve_mcp(vault: Vault) -> None:
+    for line in sys.stdin:
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            msg = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        method, mid = msg.get("method", ""), msg.get("id")
+        if mid is None:
+            continue
+        try:
+            if method == "initialize":
+                result = {
+                    "protocolVersion": "2024-11-05",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "ctxseal", "version": VERSION},
+                }
+            elif method == "tools/list":
+                result = {"tools": MCP_TOOLS}
+            elif method == "tools/call":
+                params = msg.get("params", {})
+                out = _mcp_call(vault, params.get("name", ""),
+                                params.get("arguments") or {})
+                result = {"content": [{"type": "text", "text": json.dumps(
+                    out, ensure_ascii=False)}], "isError": False}
+            elif method == "ping":
+                result = {}
+            else:
+                raise ValueError(f"unknown method {method}")
+            reply = {"jsonrpc": "2.0", "id": mid, "result": result}
+        except Exception as exc:  # keep the server alive on tool errors
+            reply = {"jsonrpc": "2.0", "id": mid,
+                     "error": {"code": -32000, "message": str(exc)}}
+        sys.stdout.write(json.dumps(reply) + "\n")
+        sys.stdout.flush()
+
+
+# -- CLI ----------------------------------------------------------------------
+def default_db() -> str:
+    return os.environ.get(
+        "CTXSEAL_DB", str(Path.home() / ".ctxseal" / "context.db"))
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="ctxseal",
+        description="Sealed context vault for coding agents (SHA-512).")
+    parser.add_argument("--db", default=default_db())
+    parser.add_argument("--version", action="version",
+                        version=f"ctxseal {VERSION}")
+    sub = parser.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("index"); p.add_argument("path")
+    p.add_argument("--label")
+    p = sub.add_parser("index-text"); p.add_argument("label")
+    p.add_argument("--stdin", action="store_true")
+    p = sub.add_parser("search"); p.add_argument("queries", nargs="+")
+    p.add_argument("--limit", type=int, default=8); p.add_argument("--label")
+    p = sub.add_parser("run"); p.add_argument("--query")
+    p.add_argument("--timeout", type=int, default=120)
+    p.add_argument("--label"); p.add_argument("argv", nargs=argparse.REMAINDER)
+    p = sub.add_parser("fetch"); p.add_argument("url"); p.add_argument("--label")
+    p = sub.add_parser("journal"); p.add_argument("payload")
+    p.add_argument("--kind", default="note")
+    p = sub.add_parser("resume"); p.add_argument("seq", nargs="?", type=int)
+    p = sub.add_parser("purge"); p.add_argument("label")
+    sub.add_parser("stats"); sub.add_parser("verify"); sub.add_parser("doctor")
+    sub.add_parser("mcp")
+    args = parser.parse_args(argv)
+    vault = Vault(args.db)
+    try:
+        if args.cmd == "mcp":
+            serve_mcp(vault)
+            return 0
+        if args.cmd == "index":
+            out = vault.index_file(args.path, args.label)
+        elif args.cmd == "index-text":
+            out = vault.index_text(args.label, sys.stdin.read())
+        elif args.cmd == "search":
+            out = vault.search(args.queries, args.limit, args.label)
+        elif args.cmd == "run":
+            cmd = args.argv[1:] if args.argv[:1] == ["--"] else args.argv
+            out = vault.run(cmd, args.query, args.timeout, label=args.label)
+        elif args.cmd == "fetch":
+            out = vault.fetch(args.url, args.label)
+        elif args.cmd == "journal":
+            out = vault.journal_add(args.kind, args.payload)
+        elif args.cmd == "resume":
+            out = vault.resume(args.seq)
+        elif args.cmd == "purge":
+            out = vault.purge(args.label)
+        elif args.cmd == "stats":
+            out = vault.stats()
+        elif args.cmd == "verify":
+            out = vault.verify()
+        else:
+            out = vault.doctor()
+        print(json.dumps(out, ensure_ascii=False, indent=1))
+        return 0 if out.get("ok", True) else 1
+    finally:
+        vault.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

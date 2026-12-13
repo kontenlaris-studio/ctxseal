@@ -1,0 +1,137 @@
+<div align="center">
+
+<img src="assets/logo.png?v=1" width="280" alt="CtxSeal logo">
+
+# CtxSeal
+
+**Sealed context vault for coding agents — large tool output stays out of the
+context window, sealed locally under SHA-512.**
+
+![version](https://img.shields.io/badge/version-1.0.0-0A1931?style=for-the-badge&labelColor=FF7A00)
+![python](https://img.shields.io/badge/Python-3.10%2B-0A1931?style=for-the-badge&labelColor=FF7A00)
+![license](https://img.shields.io/badge/License-MIT-0A1931?style=for-the-badge&labelColor=FF7A00)
+![by](https://img.shields.io/badge/By-Kontenlaris%20Studio-0A1931?style=for-the-badge&labelColor=FF7A00)
+
+</div>
+
+A coding agent reads files, runs commands and fetches pages — and every byte
+of output lands in its context window. CtxSeal seals that output into a local
+SQLite vault instead: chunked, deduplicated, compressed, and indexed with
+FTS5. The agent gets a short receipt, then searches back only the small
+snippets it actually needs.
+
+One file, Python standard library only, zero dependencies, zero telemetry.
+Nothing leaves your machine except a URL fetch you explicitly ask for.
+
+## SHA-512 security basis
+
+- **Content-addressed chunks** — every chunk is stored under its SHA-512
+  digest, so identical output is stored once and any tampering changes the
+  address.
+- **Source manifests** — every sealed source carries a SHA-512 digest of its
+  full content, optionally signed with **HMAC-SHA512** when `CTXSEAL_KEY` is
+  set.
+- **Hash-chained journal** — session decisions are appended to a SHA-512
+  chain; editing history breaks the chain, and the chain head can be
+  HMAC-signed.
+- **`verify`** recomputes every chunk digest, every manifest, every
+  signature, and the whole journal chain.
+- **Hardened execution** — commands run as argv with **no shell**, a
+  scrubbed environment (allowlist only, secrets do not leak in), a timeout,
+  and a capped reply.
+- **SSRF-guarded fetch** — only public http(s) addresses; private, loopback
+  and link-local targets are refused, including across redirects.
+- **Locked-down storage** — database mode `600` in a `700` directory.
+
+Honest boundary: SHA-512 is a hash, not encryption. It proves integrity and,
+with HMAC, authenticity — it does not hide content. CtxSeal protects the
+vault with file permissions and by never sending it anywhere; if you need
+confidentiality at rest, put the database on an encrypted volume.
+
+## Quick start
+
+```sh
+git clone https://github.com/kontenlaris-studio/ctxseal
+cd ctxseal
+
+# Seal a large log (agent gets a one-line receipt, not 2.6 MB)
+python3 ctxseal.py index /var/log/app.log --label app-log
+
+# Search it back: small ranked snippets only
+python3 ctxseal.py search "payment gateway timeout"
+
+# Run a command; full output is sealed, reply is capped
+python3 ctxseal.py run --query "ERROR" -- make test
+
+# Fetch a public page into the vault
+python3 ctxseal.py fetch https://example.com/docs
+
+# Journal a decision, resume later in <=2 KiB, verify everything
+python3 ctxseal.py journal "chose FTS5 over embeddings" --kind decision
+python3 ctxseal.py resume
+CTXSEAL_KEY='your-secret' python3 ctxseal.py verify
+python3 ctxseal.py stats
+python3 ctxseal.py doctor
+```
+
+Default database: `~/.ctxseal/context.db` (override with `--db` or
+`CTXSEAL_DB`). Set `CTXSEAL_LEAN=1` to skip the trigram index — roughly 3x
+smaller database, word search only (no path/fragment matching).
+
+## MCP server
+
+CtxSeal speaks MCP over stdio, so any MCP-capable agent can use it:
+
+```json
+{
+  "mcpServers": {
+    "ctxseal": {
+      "command": "python3",
+      "args": ["/path/to/ctxseal.py", "mcp"]
+    }
+  }
+}
+```
+
+Tools: `seal_index`, `seal_search`, `seal_run`, `seal_fetch`,
+`seal_journal`, `seal_resume`, `seal_stats`, `seal_verify`, `seal_purge`.
+
+## How it works
+
+1. **Seal** — input is split losslessly into ≤4 KiB chunks (heading-aware for
+   Markdown). Each chunk is SHA-512-addressed, zlib-compressed, and stored
+   once no matter how many sources contain it.
+2. **Index** — two contentless FTS5 indexes: Porter-stemmed for words,
+   trigram for paths and fragments.
+3. **Search** — AND-first matching with OR fallback, BM25 ranking per index,
+   fused with Reciprocal Rank Fusion; snippets capped at 800 B.
+4. **Resume** — the hash-chained journal condenses to a ≤2 KiB state block;
+   full entries are one `resume <seq>` away.
+5. **Verify** — digests, manifests, HMAC signatures and the journal chain
+   are recomputed end to end.
+
+## Measured, not marketed
+
+`python3 bench/bench.py` on the author's machine (13 Dec 2026): a 2.61 MB
+synthetic log (646 chunks) sealed in 0.31 s; a targeted search returned
+349 B in 1.5 ms — 99.99% of that log kept out of context **for that query**;
+full SHA-512 verification of every chunk in 0.03 s. Compressed chunk storage
+was 0.41 MB; the FTS5 indexes are the disk cost (lean mode cuts the database
+roughly 3x). Small outputs that must be read whole save nothing — CtxSeal is
+for output that is large and whose answer is small.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s tests -v   # 11 tests
+```
+
+Covering dedup, tamper detection (chunk and journal), env scrubbing, output
+caps, SSRF refusal, state-block cap, purge, permissions, and an MCP smoke
+test.
+
+## License
+
+MIT. Original implementation by Kontenlaris Studio — the pattern (externalize
+tool output, search it locally) is a public idea; no third-party code is
+included.
