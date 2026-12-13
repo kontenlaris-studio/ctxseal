@@ -224,6 +224,15 @@ Covering dedup, tamper detection (chunk and journal), env scrubbing, output
 caps, SSRF refusal, state-block cap, purge, permissions, host hooks, batch,
 and an MCP smoke test.
 
+## Dogfooding
+
+CtxSeal seals its author's own bot logs (social-media publish errors and
+a game-automation runner, ~1.2 MB) into a lean vault every 6 hours.
+Measured on that corpus: sealing 0.66 s, targeted search ~13 ms returning
+~3 KB instead of 1.19 MB (99.77% kept out of context), SHA-512 verify
+clean. Lean mode keeps the vault at ~1.19 MB where the full trigram
+index needed 4.57 MB.
+
 ## License
 
 MIT. Original implementation by Kontenlaris Studio — the pattern (externalize
